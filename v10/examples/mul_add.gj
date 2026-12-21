@@ -1,0 +1,10 @@
+module mul_add;
+// Four-term addition chain (fused by v0.3 carry pass), multiplication and subtraction.
+fn main() -> bigint {
+  let a: bigint = 123456789012345678901234567890;
+  let b: bigint = 987654321098765432109876543210;
+  let c: bigint = 55555555555555555555;
+  let d: bigint = 42;
+  let s: bigint = a + b + c + d;
+  return (s * b) - 7;
+}

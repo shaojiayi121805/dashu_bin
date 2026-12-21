@@ -7573,27 +7573,109 @@ inline void BigInt::shrBitsInPlace(size_t s) { *this = shrBits(*this, s); }
 #include <windows.h>
 #endif
 
-// ---- �̱߳��ػ��յ� u64 limb ����: �޲ι��첻д�� + ���ۿ��ٸ��� ----
-// Windows x64: ͨ�� TEB TlsSlots[64] (gs:0x1480) ֱ�Ӷ�д���̲߳�λ��
-// �ܿ� malloc/delete �� ~25ns ����������ƽ̨���˵� operator new/delete��
+// ---- GJ_PORT_P3: 跨平台线程/核/暂停/亲和性/对齐与 64x64->128 封装 ----
+#include <cstddef>
+#if defined(__linux__)
+#include <sched.h>
+#endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
+typedef uint64_t GjCpuMask;
+inline unsigned gjHardwareThreads() {
+    unsigned hc = std::thread::hardware_concurrency();
+    return hc ? hc : 1u;
+}
+inline void gjCpuPause() {
+#if (defined(__x86_64__) || defined(__i386__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ __volatile__("pause");
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("yield");
+#else
+    std::this_thread::yield();
+#endif
+}
+inline bool gjPinCurrentThread(GjCpuMask mask) {
+#if defined(_WIN32)
+    if (!mask) return false;
+    return SetThreadAffinityMask(GetCurrentThread(), (GjCpuMask)mask) != 0;
+#elif defined(__linux__)
+    if (!mask || sizeof(cpu_set_t) * 8 < 64) return false;
+    cpu_set_t set; CPU_ZERO(&set);
+    for (int b = 0; b < 64; b++) if (mask & (1ULL << b)) CPU_SET(b, &set);
+    return sched_setaffinity(0, sizeof(set), &set) == 0;
+#else
+    (void)mask; return false; // macOS/BSD 等无公开绑核接口：安全回退不绑核
+#endif
+}
+namespace gjport {
+typedef uint64_t u64;
+inline u64 mul128(u64 a, u64 b, u64 &hi) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    return _umul128(a, b, &hi);
+#else
+    unsigned __int128 p = (unsigned __int128)a * b;
+    hi = (u64)(p >> 64);
+    return (u64)p;
+#endif
+}
+inline u64 addCarry(u64 a, u64 b, u64 cin, u64 &sum) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    return _addcarry_u64((unsigned char)cin, a, b, (unsigned __int64*)&sum);
+#else
+    unsigned __int128 s = (unsigned __int128)a + b + cin;
+    sum = (u64)s;
+    return (u64)(s >> 64);
+#endif
+}
+inline void *alignedAlloc(size_t size, size_t align) {
+    if (align < sizeof(void*)) align = sizeof(void*);
+#if defined(_WIN32)
+    return _aligned_malloc(size, align);
+#else
+    void *p = nullptr;
+    if (posix_memalign(&p, align, size) != 0) return nullptr;
+    return p;
+#endif
+}
+inline void alignedFree(void *p) {
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+} // namespace gjport
+
+// ---- GJ_PORT_P3: 线程本地块缓存；默认通用 thread_local，Windows TEB 仅可选加速 ----
+// Windows x64 TEB gs:0x1480 直读需显式打开 GJBIN_USE_TEB_FASTPATH=1；关闭时所有平台走标准 thread_local。
 struct GjAllocHdr { size_t bytes; size_t pad; };
-#if defined(_WIN64) && (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__)
+#ifndef GJBIN_USE_TEB_FASTPATH
+#define GJBIN_USE_TEB_FASTPATH 0
+#endif
+#if GJBIN_USE_TEB_FASTPATH && defined(_WIN64) && (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__)
 static inline DWORD gjallocTlsIndex() {
     static const DWORD idx = (DWORD)TlsAlloc();
     return idx;
 }
-static inline void *gjallocTebGet() {
+static inline void *gjallocGet() {
     DWORD idx = gjallocTlsIndex();
     if (idx >= 64) return nullptr;
     void *r;
     __asm__("movq %%gs:0x1480(,%1,8), %0" : "=r"(r) : "r"((unsigned long long)idx));
     return r;
 }
-static inline void gjallocTebSet(void *p) {
+static inline void gjallocSet(void *p) {
     DWORD idx = gjallocTlsIndex();
     if (idx >= 64) return;
     __asm__("movq %0, %%gs:0x1480(,%1,8)" :: "r"(p), "r"((unsigned long long)idx) : "memory");
 }
+#else
+static inline void *&gjallocSlotRef() { static thread_local void *slot = nullptr; return slot; }
+static inline void *gjallocGet() { return gjallocSlotRef(); }
+static inline void gjallocSet(void *p) { gjallocSlotRef() = p; }
 #endif
 template<class T>
 struct GjAlloc {
@@ -7605,9 +7687,9 @@ struct GjAlloc {
 #if defined(_WIN64) && (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__)
         if (bytes >= 256) {
             // TLS �����������������ȡ��һ�鲻��ֱ��ײ operator new
-            GjAllocHdr *head = (GjAllocHdr*)gjallocTebGet();
+            GjAllocHdr *head = (GjAllocHdr*)gjallocGet();
             if (head && head->bytes == bytes) {
-                gjallocTebSet((void*)head->pad);
+                gjallocSet((void*)head->pad);
                 head->pad = 0;
                 return (T*)(head + 1);
             }
@@ -7624,7 +7706,7 @@ struct GjAlloc {
             }
             if (best) {
                 if (bestPrev) bestPrev->pad = (size_t)((GjAllocHdr*)best->pad);
-                else gjallocTebSet((void*)(GjAllocHdr*)best->pad);
+                else gjallocSet((void*)(GjAllocHdr*)best->pad);
                 best->pad = 0;
                 return (T*)(best + 1);
             }
@@ -7639,7 +7721,7 @@ struct GjAlloc {
         GjAllocHdr *h = ((GjAllocHdr*)p) - 1;
 #if defined(_WIN64) && (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__)
         if (h->bytes >= 256 && h->bytes <= (1u << 20)) {
-            GjAllocHdr *head = (GjAllocHdr*)gjallocTebGet();
+            GjAllocHdr *head = (GjAllocHdr*)gjallocGet();
             GjAllocHdr *cur = head;
             int cnt = 0;
             // ���� 4 �飨ÿ�� <= 1 MiB������ <= 4 MiB������ʱ��̭��ɿ飬�Ѹ��ͷŵĿ�Ż����ף�
@@ -7654,7 +7736,7 @@ struct GjAlloc {
                 }
             }
             h->pad = (size_t)head;
-            gjallocTebSet(h);
+            gjallocSet(h);
             return;
         }
 #endif
@@ -7676,14 +7758,127 @@ using GjVec = std::vector<uint64_t, GjAlloc<uint64_t>>;
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("O3,unroll-loops")
-#if (defined(__x86_64__) || defined(__amd64__)) && !defined(GJ_NO_CPU_NATIVE)
-#if __GNUC__ >= 12
-#pragma GCC target("avx2,bmi,bmi2")
+#endif
+
+// GJ_PORT_P0/P1: 基线不再全局抬到 AVX2；运行期按 CPUID/XGETBV 选特化核。
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#include <cpuid.h>
+#endif
+#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32) && !defined(GJ_DISABLE_WIN_ASM)
+#define GJ_WIN64_GNU_ASM 1
 #else
-#pragma GCC target("avx2,bmi,bmi2")
+#define GJ_WIN64_GNU_ASM 0
 #endif
+namespace gjcpu {
+// 能力位图（保留 r7/r8 位序，新增高位）:
+// bit0 AVX1/OSXSAVE-YMM, bit1 AVX2, bit2 BMI2, bit3 ADX, bit4 SSE2, bit5 AVX512F+OS-ZMM
+enum Cap : unsigned {
+    CAP_AVX1 = 1u << 0, CAP_AVX2 = 1u << 1, CAP_BMI2 = 1u << 2, CAP_ADX = 1u << 3,
+    CAP_SSE2 = 1u << 4, CAP_AVX512F = 1u << 5,
+    CAP_ALL_SIMD = CAP_AVX1 | CAP_AVX2 | CAP_SSE2 | CAP_AVX512F
+};
+enum BackendId { BE_SCALAR = 0, BE_SSE2 = 1, BE_AVX1 = 2, BE_AVX2 = 3, BE_AVX512 = 4 };
+struct BackendDesc { int id; const char *name; unsigned need; };
+inline const BackendDesc *backendTable(size_t &count) {
+    static const BackendDesc tab[] = {
+        {BE_SCALAR, "scalar", 0},
+        {BE_SSE2,   "sse2",   CAP_SSE2},
+        {BE_AVX1,   "avx1",   CAP_AVX1 | CAP_SSE2},
+        {BE_AVX2,   "avx2",   CAP_AVX2 | CAP_AVX1 | CAP_SSE2},
+        {BE_AVX512, "avx512", CAP_AVX512F | CAP_AVX2 | CAP_AVX1 | CAP_SSE2}
+    };
+    count = sizeof(tab) / sizeof(tab[0]);
+    return tab;
+}
+inline unsigned detectMask() {
+    unsigned m = 0;
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax) : "a"(0) : "ebx", "ecx", "edx");
+    const unsigned maxLeaf = eax;
+    if (maxLeaf < 1) return m;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    const bool osxsave = ((ecx >> 27) & 1u) != 0;
+    const bool avxbit  = ((ecx >> 28) & 1u) != 0;
+    const bool sse2bit = ((edx >> 26) & 1u) != 0;
+    unsigned long long xcr0 = 0;
+    if (osxsave) {
+        unsigned lo = 0, hi = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        xcr0 = ((unsigned long long)hi << 32) | lo;
+    }
+    if (sse2bit) m |= CAP_SSE2;
+    const bool avxOk = osxsave && avxbit && ((xcr0 & 0x6ULL) == 0x6ULL);
+    const bool zmmOk = osxsave && ((xcr0 & 0xE6ULL) == 0xE6ULL);
+    if (avxOk) m |= CAP_AVX1;
+    if (maxLeaf >= 7) {
+        __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+        if (((ebx >> 5) & 1u) && avxOk) m |= CAP_AVX2;
+        if ((ebx >> 8) & 1u) m |= CAP_BMI2;
+        if ((ebx >> 19) & 1u) m |= CAP_ADX;
+        if (((ebx >> 16) & 1u) && zmmOk) m |= CAP_AVX512F;
+    }
 #endif
-#endif
+    return m;
+}
+inline const char *requestedEnv() {
+    const char *f = std::getenv("GJ_FORCE_BACKEND");
+    return f ? f : "";
+}
+inline unsigned caps() {
+    static const unsigned m = []() {
+        unsigned v = detectMask();
+        const char *f = requestedEnv();
+        if (f && *f && std::strcmp(f, "auto") != 0) {
+            if (std::strcmp(f, "scalar") == 0) {
+                v = 0;
+            } else if (std::strcmp(f, "sse2") == 0) {
+                v = (v & CAP_SSE2) ? CAP_SSE2 : 0;
+            } else if (std::strcmp(f, "avx1") == 0) {
+                unsigned keep = v & (CAP_SSE2 | CAP_AVX1);
+                v = ((keep & CAP_AVX1) == CAP_AVX1 && (keep & CAP_SSE2)) ? keep : ((v & CAP_SSE2) ? CAP_SSE2 : 0);
+            } else if (std::strcmp(f, "avx2") == 0) {
+                unsigned keep = v & (CAP_SSE2 | CAP_AVX1 | CAP_AVX2 | CAP_BMI2 | CAP_ADX);
+                if ((keep & (CAP_SSE2 | CAP_AVX1 | CAP_AVX2)) == (CAP_SSE2 | CAP_AVX1 | CAP_AVX2)) v = keep;
+                else if ((keep & (CAP_SSE2 | CAP_AVX1)) == (CAP_SSE2 | CAP_AVX1)) v = keep & ~(CAP_AVX2 | CAP_BMI2 | CAP_ADX);
+                else v = (keep & CAP_SSE2) ? CAP_SSE2 : 0;
+            } else if (std::strcmp(f, "avx512") == 0) {
+                // 不支持 AVX512 时保留已探测能力，安全回退到当前最高可用后端
+                if (!(v & CAP_AVX512F)) v &= ~CAP_AVX512F;
+            } else {
+                // 非法值：按 auto 处理（保留探测结果）
+            }
+        }
+        return v;
+    }();
+    return m;
+}
+inline bool hasSse2() { return (caps() & CAP_SSE2) != 0; }
+inline bool hasAvx1() { return (caps() & CAP_AVX1) != 0; }
+inline bool hasAvx2() { return (caps() & (CAP_AVX1 | CAP_AVX2)) == (CAP_AVX1 | CAP_AVX2); }
+inline bool hasAvx512() { return (caps() & (CAP_AVX512F | CAP_AVX2 | CAP_AVX1 | CAP_SSE2)) == (CAP_AVX512F | CAP_AVX2 | CAP_AVX1 | CAP_SSE2); }
+inline bool hasBmi2() { return (caps() & CAP_BMI2) != 0; }
+inline bool hasAdx()  { return (caps() & CAP_ADX) != 0; }
+inline int activeBackend() {
+    const unsigned m = caps();
+    if (hasAvx512()) return BE_AVX512;
+    if (hasAvx2()) return BE_AVX2;
+    if (hasAvx1() && hasSse2()) return BE_AVX1;
+    if (hasSse2()) return BE_SSE2;
+    return BE_SCALAR;
+}
+inline const char *backendName() {
+    size_t n = 0; const BackendDesc *t = backendTable(n);
+    int id = activeBackend();
+    for (size_t i = 0; i < n; i++) if (t[i].id == id) return t[i].name;
+    return "scalar";
+}
+inline const char *requestedBackend() {
+    const char *f = requestedEnv();
+    return (f && *f) ? f : "auto";
+}
+} // namespace gjcpu
 
 // ------------------------------------------------------------
 //  CUDA / GPU ���У������� limb �棬Ĭ�ϲ����ã�
@@ -7733,8 +7928,16 @@ int  gjbin_cuda_enabled(void);
 }
 #endif
 
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
 #include <immintrin.h>
+#endif
+
+// GJ-ASM v0.1 opt-in bridge (see asm/gj_asm.h): when defined, the low-level
+// gjbin_* wrappers below route through the unified SysV-ABI GJ-ASM library
+// (link asm/gj_asm_x86_64.S on x86-64, or use its scalar backend elsewhere).
+// Undefined by default: r9 behaviour and single-header builds are unchanged.
+#if defined(GJ_BIN_USE_GJ_ASM)
+#include "asm/gj_asm.h"
 #endif
 
 namespace gjbin {
@@ -7744,7 +7947,7 @@ typedef uint32_t u32;
 typedef unsigned __int128 u128;
 typedef int64_t i64;
 typedef __int128 i128;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
 extern "C" {
 u64 gjbin_add_n(u64 *r, const u64 *a, const u64 *b, size_t n);
 u64 gjbin_sub_n(u64 *r, const u64 *a, const u64 *b, size_t n);
@@ -7752,46 +7955,510 @@ u64 gjbin_mul_1(u64 *r, const u64 *a, size_t n, u64 c);
 }
 #endif
 
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-// AVX2 Ͷ�����ӷ�/�������� 4-limb ������ raw sum/diff �� generate/borrow λ��
-// ���費���� propagate λ��sum==~0 �� diff==0������ pacc �����򷵻� ~0ULL ���ر�����
-// ��Ϊ�� propagate ʱ carry-in ֻȡ����ǰһ limb �� generate������������֮���޴��н�λ����
-alignas(32) static const u64 GJ_CV32[32][4] = {
-    {0, 0, 0, 0},
-    {1, 0, 0, 0},
-    {0, 1, 0, 0},
-    {1, 1, 0, 0},
-    {0, 0, 1, 0},
-    {1, 0, 1, 0},
-    {0, 1, 1, 0},
-    {1, 1, 1, 0},
-    {0, 0, 0, 1},
-    {1, 0, 0, 1},
-    {0, 1, 0, 1},
-    {1, 1, 0, 1},
-    {0, 0, 1, 1},
-    {1, 0, 1, 1},
-    {0, 1, 1, 1},
-    {1, 1, 1, 1},
-    {0, 0, 0, 0},
-    {1, 0, 0, 0},
-    {0, 1, 0, 0},
-    {1, 1, 0, 0},
-    {0, 0, 1, 0},
-    {1, 0, 1, 0},
-    {0, 1, 1, 0},
-    {1, 1, 1, 0},
-    {0, 0, 0, 1},
-    {1, 0, 0, 1},
-    {0, 1, 0, 1},
-    {1, 1, 0, 1},
-    {0, 0, 1, 1},
-    {1, 0, 1, 1},
-    {0, 1, 1, 1},
-    {1, 1, 1, 1},
-};
-static const size_t GJBIN_AVX2_MIN = 256;
+extern "C" {
+u64 gjbin_add_n(u64 *r, const u64 *a, const u64 *b, size_t n);
+u64 gjbin_sub_n(u64 *r, const u64 *a, const u64 *b, size_t n);
+u64 gjbin_add_nc(u64 *r, const u64 *a, const u64 *b, size_t n, u64 cin);
+u64 gjbin_sub_nc(u64 *r, const u64 *a, const u64 *b, size_t n, u64 bin);
+}
+#if defined(GJ_BIN_USE_GJ_ASM)
+extern "C" u64 gjbin_add_n(u64 *r, const u64 *a, const u64 *b, size_t n) {
+    return ::gjasm::add_n(r, a, b, n);
+}
+extern "C" u64 gjbin_sub_n(u64 *r, const u64 *a, const u64 *b, size_t n) {
+    return ::gjasm::sub_n(r, a, b, n);
+}
+extern "C" u64 gjbin_add_nc(u64 *r, const u64 *a, const u64 *b, size_t n, u64 cin) {
+    return ::gjasm::add_nc(r, a, b, n, cin);
+}
+extern "C" u64 gjbin_sub_nc(u64 *r, const u64 *a, const u64 *b, size_t n, u64 bin) {
+    return ::gjasm::sub_nc(r, a, b, n, bin);
+}
+#elif !GJ_WIN64_GNU_ASM
+extern "C" u64 gjbin_add_n(u64 *r, const u64 *a, const u64 *b, size_t n) {
+    u64 c = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 t = (u128)a[i] + b[i] + c;
+        r[i] = (u64)t; c = (u64)(t >> 64);
+    }
+    return c;
+}
+extern "C" u64 gjbin_sub_n(u64 *r, const u64 *a, const u64 *b, size_t n) {
+    u64 br = 0;
+    for (size_t i = 0; i < n; i++) {
+        u64 av = a[i], bv = b[i];
+        u64 t = av - bv; u64 b1 = (av < bv);
+        u64 t2 = t - br; u64 b2 = (t < br);
+        r[i] = t2; br = b1 | b2;
+    }
+    return br;
+}
+extern "C" u64 gjbin_add_nc(u64 *r, const u64 *a, const u64 *b, size_t n, u64 cin) {
+    u64 c = cin & 1u;
+    for (size_t i = 0; i < n; i++) {
+        u128 t = (u128)a[i] + b[i] + c;
+        r[i] = (u64)t; c = (u64)(t >> 64);
+    }
+    return c;
+}
+extern "C" u64 gjbin_sub_nc(u64 *r, const u64 *a, const u64 *b, size_t n, u64 bin) {
+    u64 br = bin & 1u;
+    for (size_t i = 0; i < n; i++) {
+        u64 av = a[i], bv = b[i];
+        u64 t = av - bv; u64 b1 = (av < bv);
+        u64 t2 = t - br; u64 b2 = (t < br);
+        r[i] = t2; br = b1 | b2;
+    }
+    return br;
+}
+#endif
 
+// GJ_PORT_P1: runtime BMI2+ADX gate for Win64 asm primitives.
+#if 1
+#if GJ_WIN64_GNU_ASM
+extern "C" {
+u64 gjasm_addmul1u(u64 *r, const u64 *a, size_t n, u64 b);
+u64 gjasm_submul1u(u64 *un, const u64 *v, size_t n, u64 q);
+u64 gjasm_submul_ret(u64 *un, const u64 *v, size_t n, u64 q);
+u64 gjasm_mul_1(u64 *r, const u64 *a, size_t n, u64 c);
+void gjasm_mul_basecase(u64 *r, const u64 *a, size_t na, const u64 *b, size_t nb);
+void gjasm_kara_finish(u64 *p1, size_t p1len, const u64 *high, size_t highLen, u64 *out, size_t outLen);
+u64 gjasm_lin_sub(u64 *r, const u64 *a, const u64 *b, size_t n, u64 ca, u64 cb);
+void gjasm_lin_add(u64 *r, const u64 *a, const u64 *b, size_t n, u64 ca, u64 cb);
+int gjasm_lehmer2_eq(u64 *ox, u64 *oy, const u64 *x, const u64 *y, size_t n, u64 a00, u64 a01, u64 a10, u64 a11);
+int gjasm_lehmer2_add_eq(u64 *ox, u64 *oy, const u64 *x, const u64 *y, size_t n, u64 a00, u64 a01, u64 a10, u64 a11);
+}
+inline bool gj_fastMulAsm() { return gjcpu::hasBmi2() && gjcpu::hasAdx(); }
+#else
+inline bool gj_fastMulAsm() { return false; }
+#endif
+
+extern "C" u64 gjbin_addmul1u(u64 *r, const u64 *a, size_t n, u64 b) {
+#if defined(GJ_BIN_USE_GJ_ASM)
+    return ::gjasm::addmul_1(r, a, n, b);
+#else
+#if GJ_WIN64_GNU_ASM
+    if (gj_fastMulAsm()) return gjasm_addmul1u(r, a, n, b);
+#endif
+    u128 c = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 t = (u128)a[i] * b + r[i] + c;
+        r[i] = (u64)t;
+        c = t >> 64;
+    }
+    return (u64)c;
+#endif
+}
+
+extern "C" u64 gjbin_submul1u(u64 *un, const u64 *v, size_t n, u64 q) {
+#if defined(GJ_BIN_USE_GJ_ASM)
+    // n+1-limb form: subtract q*v from un[0..n], return 0/1 final borrow.
+    return ::gjasm::submul1u(un, v, n, q);
+#else
+#if GJ_WIN64_GNU_ASM
+    if (gj_fastMulAsm()) return gjasm_submul1u(un, v, n, q);
+#endif
+    u64 hi = 0, borrow = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 p = (u128)q * v[i] + hi;
+        u64 plo = (u64)p;
+        hi = (u64)(p >> 64);
+        u64 t = un[i];
+        u64 d = t - plo;
+        u64 b1 = (t < plo);
+        u64 d2 = d - borrow;
+        u64 b2 = (d < borrow);
+        un[i] = d2;
+        borrow = b1 | b2;
+    }
+    u64 top = un[n];
+    u64 d = top - hi;
+    u64 b1 = (top < hi);
+    u64 d2 = d - borrow;
+    u64 b2 = (d < borrow);
+    un[n] = d2;
+    return (b1 | b2) ? 1u : 0u;
+#endif
+}
+
+extern "C" u64 gjbin_submul_ret(u64 *un, const u64 *v, size_t n, u64 q) {
+#if defined(GJ_BIN_USE_GJ_ASM)
+    return ::gjasm::submul_1(un, v, n, q);
+#else
+#if GJ_WIN64_GNU_ASM
+    if (gj_fastMulAsm()) return gjasm_submul_ret(un, v, n, q);
+#endif
+    u64 hi = 0, borrow = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 p = (u128)q * v[i] + hi;
+        u64 plo = (u64)p;
+        hi = (u64)(p >> 64);
+        u64 t = un[i];
+        u64 d = t - plo;
+        u64 b1 = (t < plo);
+        u64 d2 = d - borrow;
+        u64 b2 = (d < borrow);
+        un[i] = d2;
+        borrow = b1 | b2;
+    }
+    return hi + borrow;
+#endif
+}
+
+extern "C" u64 gjbin_mul_1(u64 *r, const u64 *a, size_t n, u64 c) {
+#if defined(GJ_BIN_USE_GJ_ASM)
+    return ::gjasm::mul_1(r, a, n, c);
+#else
+#if GJ_WIN64_GNU_ASM
+    if (gj_fastMulAsm()) return gjasm_mul_1(r, a, n, c);
+#endif
+    u64 carry = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 t = (u128)a[i] * c + carry;
+        r[i] = (u64)t;
+        carry = (u64)(t >> 64);
+    }
+    return carry;
+#endif
+}
+
+extern "C" void gjbin_mul_basecase(u64 *r, const u64 *a, size_t na, const u64 *b, size_t nb) {
+#if defined(GJ_BIN_USE_GJ_ASM)
+    if (na == 0 || nb == 0) {
+        if (na + nb) std::memset(r, 0, (na + nb) * sizeof(u64));
+        return;
+    }
+    ::gjasm::mul_basecase(r, a, na, b, nb);
+    return;
+#else
+#if GJ_WIN64_GNU_ASM
+    if (na == 0 || nb == 0) {
+        if (na + nb) std::memset(r, 0, (na + nb) * sizeof(u64));
+        return;
+    }
+    if (gj_fastMulAsm()) { gjasm_mul_basecase(r, a, na, b, nb); return; }
+#endif
+    std::memset(r, 0, (na + nb) * sizeof(u64));
+    for (size_t i = 0; i < na; i++) {
+        u64 ai = a[i];
+        u64 carry = 0;
+        size_t j = 0;
+        for (; j < nb; j++) {
+            u128 cur = (u128)ai * b[j] + r[i + j] + carry;
+            r[i + j] = (u64)cur;
+            carry = (u64)(cur >> 64);
+        }
+        size_t k = i + j;
+        while (carry && k < na + nb) {
+            u128 cur = (u128)r[k] + carry;
+            r[k] = (u64)cur;
+            carry = (u64)(cur >> 64);
+            k++;
+        }
+    }
+#endif
+}
+
+extern "C" void gjbin_kara_finish(u64 *p1, size_t p1len, const u64 *high, size_t highLen, u64 *out, size_t outLen) {
+#if defined(GJ_BIN_USE_GJ_ASM)
+    ::gjasm::kara_finish(p1, p1len, high, highLen, out, outLen);
+    return;
+#else
+#if GJ_WIN64_GNU_ASM
+    if (gj_fastMulAsm()) { gjasm_kara_finish(p1, p1len, high, highLen, out, outLen); return; }
+#endif
+    size_t n1 = (highLen < p1len) ? highLen : p1len;
+    u64 borrow = 0, carry = 0;
+    for (size_t i = 0; i < n1; i++) {
+        u64 pv = p1[i], hv = high[i];
+        u64 d0 = pv - hv;
+        u64 b0 = (pv < hv);
+        u64 d = d0 - borrow;
+        u64 b1 = (d0 < borrow);
+        borrow = b0 | b1;
+        u128 s = (u128)out[i] + d + carry;
+        out[i] = (u64)s;
+        carry = (u64)(s >> 64);
+    }
+    for (size_t i = n1; i < p1len; i++) {
+        u64 d0 = p1[i];
+        u64 b0 = (d0 < borrow);
+        u64 d = d0 - borrow;
+        borrow = b0;
+        u128 s = (u128)out[i] + d + carry;
+        out[i] = (u64)s;
+        carry = (u64)(s >> 64);
+    }
+    for (size_t i = p1len; carry && i < outLen; i++) {
+        u128 s = (u128)out[i] + carry;
+        out[i] = (u64)s;
+        carry = (u64)(s >> 64);
+    }
+#endif
+}
+
+extern "C" u64 gjbin_lin_sub(u64 *r, const u64 *a, const u64 *b, size_t n, u64 ca, u64 cb) {
+#if defined(GJ_BIN_USE_GJ_ASM)
+    return ::gjasm::lin_sub(r, a, b, n, ca, cb);
+#else
+#if GJ_WIN64_GNU_ASM
+    if (gj_fastMulAsm()) return gjasm_lin_sub(r, a, b, n, ca, cb);
+#endif
+    u64 ca_hi = 0, cb_hi = 0, borrow = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 pa = (u128)a[i] * ca + ca_hi;
+        u64 alo = (u64)pa;
+        ca_hi = (u64)(pa >> 64);
+        u128 pb = (u128)b[i] * cb + cb_hi;
+        u64 blo = (u64)pb;
+        cb_hi = (u64)(pb >> 64);
+        u64 d0 = alo - blo;
+        u64 b1 = (alo < blo);
+        u64 d = d0 - borrow;
+        u64 b2 = (d0 < borrow);
+        r[i] = d;
+        borrow = b1 | b2;
+    }
+    return ca_hi - cb_hi - borrow;
+#endif
+}
+
+extern "C" void gjbin_lin_add(u64 *r, const u64 *a, const u64 *b, size_t n, u64 ca, u64 cb) {
+#if defined(GJ_BIN_USE_GJ_ASM)
+    ::gjasm::lin_add(r, a, b, n, ca, cb);
+    return;
+#else
+    // r9 Win64 fast asm had a carry-propagation defect on multi-limb inputs
+    // (verified against exact big-integer arithmetic); use the verified C++ path.
+    u64 carry = 0, top = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 p1 = (u128)a[i] * ca;
+        u128 p2 = (u128)b[i] * cb;
+        u64 l1 = (u64)p1, h1 = (u64)(p1 >> 64);
+        u64 l2 = (u64)p2, h2 = (u64)(p2 >> 64);
+        u64 t0 = l1 + l2;
+        u64 c0 = (t0 < l1);
+        u64 t1 = h1 + h2;
+        u64 t2 = (t1 < h1) ? 1u : 0u;
+        u64 old = t1; t1 += c0; if (t1 < old) t2++;
+        old = t0; t0 += carry; u64 c2 = (t0 < old);
+        old = t1; t1 += c2; if (t1 < old) t2++;
+        old = t1; t1 += top; if (t1 < old) t2++;
+        r[i] = t0;
+        carry = t1;
+        top = t2;
+    }
+    r[n] = carry;
+    r[n + 1] = top;
+#endif
+}
+
+extern "C" int gjbin_lehmer2_eq(u64 *ox, u64 *oy, const u64 *x, const u64 *y, size_t n,
+                                u64 a00, u64 a01, u64 a10, u64 a11) {
+    if (n == 0) { ox[0] = 0; oy[0] = 0; return 1; }
+#if defined(GJ_BIN_USE_GJ_ASM)
+    return ::gjasm::lehmer2_eq(ox, oy, x, y, n, a00, a01, a10, a11);
+#else
+#if GJ_WIN64_GNU_ASM
+    if (gj_fastMulAsm()) return gjasm_lehmer2_eq(ox, oy, x, y, n, a00, a01, a10, a11);
+#endif
+    i64 cx = 0, cy = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 dx = (u128)a00 * x[i] - (u128)a01 * y[i] + (u128)(i128)cx;
+        ox[i] = (u64)dx;
+        cx = (i64)(u64)(dx >> 64);
+        u128 dy = (u128)a11 * y[i] - (u128)a10 * x[i] + (u128)(i128)cy;
+        oy[i] = (u64)dy;
+        cy = (i64)(u64)(dy >> 64);
+    }
+    ox[n] = (u64)cx;
+    oy[n] = (u64)cy;
+    return (cx >= 0 && cy >= 0) ? 1 : 0;
+#endif
+}
+
+extern "C" int gjbin_lehmer2_add_eq(u64 *ox, u64 *oy, const u64 *x, const u64 *y, size_t n,
+                                    u64 a00, u64 a01, u64 a10, u64 a11) {
+    if (n == 0) { ox[0] = 0; oy[0] = 0; return 1; }
+#if defined(GJ_BIN_USE_GJ_ASM)
+    return ::gjasm::lehmer2_add_eq(ox, oy, x, y, n, a00, a01, a10, a11);
+#else
+#if GJ_WIN64_GNU_ASM
+    if (gj_fastMulAsm()) return gjasm_lehmer2_add_eq(ox, oy, x, y, n, a00, a01, a10, a11);
+#endif
+    u64 cx = 0, cy = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 tx = (u128)a00 * x[i] + (u128)a01 * y[i] + cx;
+        ox[i] = (u64)tx;
+        cx = (u64)(tx >> 64);
+        u128 ty = (u128)a11 * y[i] + (u128)a10 * x[i] + cy;
+        oy[i] = (u64)ty;
+        cy = (u64)(ty >> 64);
+    }
+    ox[n] = cx;
+    oy[n] = cy;
+    return 1;
+#endif
+}
+#endif
+
+#if 1
+// ============================================================
+// GJ_PORT_P1/P2: 多版本整数内核 + 运行期分派表
+//   add/sub: scalar -> sse2 -> avx2 -> avx512f（AVX1 不硬套 256 位整数加）
+//   xor:     scalar -> sse2 -> avx1(浮点域 vxorps) -> avx2 -> avx512f
+//   shl/shr: scalar -> avx2 -> avx512f（SSE2/AVX1 无 64 位逐 lane 可变移位）
+// 所有 SIMD 核以 __attribute__((target(...))) 单独编译，基线代码不抬 ISA。
+// 返回值 ~0ULL 表示块内出现进位/借位传播候选，分派器回退到下一层（安全）。
+// ============================================================
+static const size_t GJBIN_SSE2_MIN = 64;        // 实测 SSE2 加/减慢于 Win64 asm 标量，仅强制 sse2 或通用标量路径启用
+static const size_t GJBIN_AVX2_MIN = 1024;      // 实测 n<=512 与标量往返，n>=1024 起稳定胜出
+static const size_t GJBIN_AVX512_MIN = 256;     // 未在真实 AVX512 机实测（待验），保守阈值
+static const size_t GJBIN_XOR_SSE2_MIN = 32;
+static const size_t GJBIN_XOR_AVX1_MIN = 32;
+static const size_t GJBIN_XOR_AVX2_MIN = 64;
+static const size_t GJBIN_XOR_AVX512_MIN = 64;
+static const size_t GJBIN_SHIFT_SSE2_MIN = 64;
+static const size_t GJBIN_SHIFT_AVX2_MIN = 1024;
+static const size_t GJBIN_SHIFT_AVX512_MIN = 256;
+
+static inline u64 gjbin_scalar_add_n(u64 *r, const u64 *a, const u64 *b, size_t n) {
+#if GJ_WIN64_GNU_ASM
+    return gjbin_add_n(r, a, b, n);
+#else
+    u64 c = 0;
+    for (size_t i = 0; i < n; i++) {
+        u128 t = (u128)a[i] + b[i] + c;
+        r[i] = (u64)t; c = (u64)(t >> 64);
+    }
+    return c;
+#endif
+}
+static inline u64 gjbin_scalar_sub_n(u64 *r, const u64 *a, const u64 *b, size_t n) {
+#if GJ_WIN64_GNU_ASM
+    return gjbin_sub_n(r, a, b, n);
+#else
+    u64 br = 0;
+    for (size_t i = 0; i < n; i++) {
+        u64 av = a[i], bv = b[i];
+        u64 t = av - bv; u64 b1 = (av < bv);
+        u64 t2 = t - br; u64 b2 = (t < br);
+        r[i] = t2; br = b1 | b2;
+    }
+    return br;
+#endif
+}
+static inline void gjbin_scalar_xor_bits(u64 *dst, const u64 *a, const u64 *b, size_t n) {
+    for (size_t i = 0; i < n; i++) dst[i] = a[i] ^ b[i];
+}
+static inline void gjbin_scalar_shl_bits(u64 *dst, const u64 *src, size_t n, int bs) {
+    dst[0] = src[0] << bs;
+    for (size_t i = 1; i < n; i++) dst[i] = (src[i] << bs) | (src[i - 1] >> (64 - bs));
+    dst[n] = src[n - 1] >> (64 - bs);
+}
+static inline void gjbin_scalar_shr_bits(u64 *dst, const u64 *src, size_t n, int bs) {
+    for (size_t i = 0; i + 1 < n; i++) dst[i] = (src[i] >> bs) | (src[i + 1] << (64 - bs));
+    dst[n - 1] = src[n - 1] >> bs;
+}
+
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+alignas(16) static const u64 GJ_CV16[4][2] = {
+    {0, 0}, {1, 0}, {0, 1}, {1, 1}
+};
+__attribute__((target("sse2"), noinline, unused))
+static __m128i gj_sse2_lt64(__m128i x, __m128i y) {
+    // SSE2 无 64 位有符号比较(pcmpgtq 属 SSE4.2)：拆成 32 位无符号比较
+    const __m128i s = _mm_set1_epi32((int)0x80000000u);
+    __m128i xh = _mm_xor_si128(_mm_shuffle_epi32(x, _MM_SHUFFLE(3, 3, 1, 1)), s);
+    __m128i yh = _mm_xor_si128(_mm_shuffle_epi32(y, _MM_SHUFFLE(3, 3, 1, 1)), s);
+    __m128i xl = _mm_xor_si128(_mm_shuffle_epi32(x, _MM_SHUFFLE(2, 2, 0, 0)), s);
+    __m128i yl = _mm_xor_si128(_mm_shuffle_epi32(y, _MM_SHUFFLE(2, 2, 0, 0)), s);
+    __m128i hiLt = _mm_cmpgt_epi32(yh, xh);
+    __m128i hiEq = _mm_cmpeq_epi32(xh, yh);
+    __m128i loLt = _mm_cmpgt_epi32(yl, xl);
+    return _mm_or_si128(hiLt, _mm_and_si128(hiEq, loLt));
+}
+__attribute__((target("sse2"), noinline, unused))
+static __m128i gj_sse2_eq64(__m128i x, __m128i y) {
+    return _mm_and_si128(_mm_cmpeq_epi32(x, y),
+        _mm_and_si128(_mm_cmpeq_epi32(_mm_shuffle_epi32(x, _MM_SHUFFLE(3, 2, 1, 0)),
+                                      _mm_shuffle_epi32(y, _MM_SHUFFLE(3, 2, 1, 0))),
+                      _mm_cmpeq_epi32(_mm_shuffle_epi32(x, _MM_SHUFFLE(2, 3, 0, 1)),
+                                      _mm_shuffle_epi32(y, _MM_SHUFFLE(2, 3, 0, 1)))));
+}
+__attribute__((target("sse2"), noinline, unused))
+static u64 gjbin_add_n_sse2_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
+    const __m128i ones = _mm_set1_epi64x(-1);
+    __m128i pacc = _mm_setzero_si128();
+    size_t i = 0;
+    u64 cin = 0;
+    for (; i + 2 <= n; i += 2) {
+        __m128i va = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
+        __m128i vb = _mm_loadu_si128((const __m128i *)(const void *)(b + i));
+        __m128i sv = _mm_add_epi64(va, vb);
+        __m128i gv = gj_sse2_lt64(sv, va);
+        pacc = _mm_or_si128(pacc, gj_sse2_eq64(sv, ones));
+        unsigned gm = (unsigned)_mm_movemask_pd(_mm_castsi128_pd(gv)) & 3u;
+        unsigned cm = (gm << 1) | (unsigned)cin;
+        sv = _mm_add_epi64(sv, _mm_load_si128((const __m128i *)(const void *)GJ_CV16[cm & 3u]));
+        _mm_storeu_si128((__m128i *)(void *)(r + i), sv);
+        cin = gm >> 1;
+    }
+    if (_mm_movemask_pd(_mm_castsi128_pd(pacc)) != 0) return ~0ULL;
+    for (; i < n; i++) {
+        u128 t = (u128)a[i] + b[i] + cin;
+        r[i] = (u64)t; cin = (u64)(t >> 64);
+    }
+    return cin;
+}
+__attribute__((target("sse2"), noinline, unused))
+static u64 gjbin_sub_n_sse2_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
+    const __m128i zero = _mm_setzero_si128();
+    __m128i pacc = _mm_setzero_si128();
+    size_t i = 0;
+    u64 bin = 0;
+    for (; i + 2 <= n; i += 2) {
+        __m128i va = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
+        __m128i vb = _mm_loadu_si128((const __m128i *)(const void *)(b + i));
+        __m128i dv = _mm_sub_epi64(va, vb);
+        __m128i gv = gj_sse2_lt64(va, vb);
+        pacc = _mm_or_si128(pacc, gj_sse2_eq64(dv, zero));
+        unsigned gm = (unsigned)_mm_movemask_pd(_mm_castsi128_pd(gv)) & 3u;
+        unsigned cm = (gm << 1) | (unsigned)bin;
+        dv = _mm_sub_epi64(dv, _mm_load_si128((const __m128i *)(const void *)GJ_CV16[cm & 3u]));
+        _mm_storeu_si128((__m128i *)(void *)(r + i), dv);
+        bin = gm >> 1;
+    }
+    if (_mm_movemask_pd(_mm_castsi128_pd(pacc)) != 0) return ~0ULL;
+    for (; i < n; i++) {
+        u64 av = a[i], bv = b[i];
+        u64 t = av - bv; u64 b1 = (av < bv);
+        u64 t2 = t - bin; u64 b2 = (t < bin);
+        r[i] = t2; bin = b1 | b2;
+    }
+    return bin;
+}
+__attribute__((target("sse2"), noinline, unused))
+static void gjbin_xor_sse2_core(u64 *dst, const u64 *a, const u64 *b, size_t n) {
+    size_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        __m128i x = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
+        __m128i y = _mm_loadu_si128((const __m128i *)(const void *)(b + i));
+        _mm_storeu_si128((__m128i *)(void *)(dst + i), _mm_xor_si128(x, y));
+    }
+    for (; i < n; i++) dst[i] = a[i] ^ b[i];
+}
+
+alignas(32) static const u64 GJ_CV32[32][4] = {
+    {0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0}, {1, 1, 0, 0},
+    {0, 0, 1, 0}, {1, 0, 1, 0}, {0, 1, 1, 0}, {1, 1, 1, 0},
+    {0, 0, 0, 1}, {1, 0, 0, 1}, {0, 1, 0, 1}, {1, 1, 0, 1},
+    {0, 0, 1, 1}, {1, 0, 1, 1}, {0, 1, 1, 1}, {1, 1, 1, 1},
+    {0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0}, {1, 1, 0, 0},
+    {0, 0, 1, 0}, {1, 0, 1, 0}, {0, 1, 1, 0}, {1, 1, 1, 0},
+    {0, 0, 0, 1}, {1, 0, 0, 1}, {0, 1, 0, 1}, {1, 1, 0, 1},
+    {0, 0, 1, 1}, {1, 0, 1, 1}, {0, 1, 1, 1}, {1, 1, 1, 1},
+};
 __attribute__((target("avx2"), noinline, unused))
 static u64 gjbin_add_n_avx2_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
     const __m256i sign = _mm256_set1_epi64x((long long)0x8000000000000000ULL);
@@ -7800,15 +8467,15 @@ static u64 gjbin_add_n_avx2_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
     size_t i = 0;
     u64 cin = 0;
     for (; i + 4 <= n; i += 4) {
-        __m256i va = _mm256_loadu_si256((const __m256i *)(a + i));
-        __m256i vb = _mm256_loadu_si256((const __m256i *)(b + i));
+        __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)(a + i));
+        __m256i vb = _mm256_loadu_si256((const __m256i *)(const void *)(b + i));
         __m256i sv = _mm256_add_epi64(va, vb);
         __m256i gv = _mm256_cmpgt_epi64(_mm256_xor_si256(va, sign), _mm256_xor_si256(sv, sign));
         pacc = _mm256_or_si256(pacc, _mm256_cmpeq_epi64(sv, ones));
         unsigned gm = (unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(gv));
         unsigned cm = (gm << 1) | (unsigned)cin;
-        sv = _mm256_add_epi64(sv, _mm256_load_si256((const __m256i *)GJ_CV32[cm]));
-        _mm256_storeu_si256((__m256i *)(r + i), sv);
+        sv = _mm256_add_epi64(sv, _mm256_load_si256((const __m256i *)(const void *)GJ_CV32[cm]));
+        _mm256_storeu_si256((__m256i *)(void *)(r + i), sv);
         cin = gm >> 3;
     }
     if (_mm256_movemask_pd(_mm256_castsi256_pd(pacc)) != 0) return ~0ULL;
@@ -7818,7 +8485,6 @@ static u64 gjbin_add_n_avx2_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
     }
     return cin;
 }
-
 __attribute__((target("avx2"), noinline, unused))
 static u64 gjbin_sub_n_avx2_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
     const __m256i sign = _mm256_set1_epi64x((long long)0x8000000000000000ULL);
@@ -7827,15 +8493,15 @@ static u64 gjbin_sub_n_avx2_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
     size_t i = 0;
     u64 bin = 0;
     for (; i + 4 <= n; i += 4) {
-        __m256i va = _mm256_loadu_si256((const __m256i *)(a + i));
-        __m256i vb = _mm256_loadu_si256((const __m256i *)(b + i));
+        __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)(a + i));
+        __m256i vb = _mm256_loadu_si256((const __m256i *)(const void *)(b + i));
         __m256i dv = _mm256_sub_epi64(va, vb);
         __m256i gv = _mm256_cmpgt_epi64(_mm256_xor_si256(vb, sign), _mm256_xor_si256(va, sign));
         pacc = _mm256_or_si256(pacc, _mm256_cmpeq_epi64(dv, zero));
         unsigned gm = (unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(gv));
         unsigned cm = (gm << 1) | (unsigned)bin;
-        dv = _mm256_sub_epi64(dv, _mm256_load_si256((const __m256i *)GJ_CV32[cm]));
-        _mm256_storeu_si256((__m256i *)(r + i), dv);
+        dv = _mm256_sub_epi64(dv, _mm256_load_si256((const __m256i *)(const void *)GJ_CV32[cm]));
+        _mm256_storeu_si256((__m256i *)(void *)(r + i), dv);
         bin = gm >> 3;
     }
     if (_mm256_movemask_pd(_mm256_castsi256_pd(pacc)) != 0) return ~0ULL;
@@ -7847,20 +8513,254 @@ static u64 gjbin_sub_n_avx2_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
     }
     return bin;
 }
+__attribute__((target("avx"), noinline, unused))
+static void gjbin_xor_avx1_core(u64 *dst, const u64 *a, const u64 *b, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256 x = _mm256_loadu_ps((const float *)(const void *)(a + i));
+        __m256 y = _mm256_loadu_ps((const float *)(const void *)(b + i));
+        __m256 z = _mm256_xor_ps(x, y);
+        _mm256_storeu_ps((float *)(void *)(dst + i), z);
+    }
+    for (; i < n; i++) dst[i] = a[i] ^ b[i];
+}
+__attribute__((target("avx2"), noinline, unused))
+static void gjbin_xor_avx2_core(u64 *dst, const u64 *a, const u64 *b, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)(const void *)(a + i));
+        __m256i y = _mm256_loadu_si256((const __m256i *)(const void *)(b + i));
+        _mm256_storeu_si256((__m256i *)(void *)(dst + i), _mm256_xor_si256(x, y));
+    }
+    for (; i < n; i++) dst[i] = a[i] ^ b[i];
+}
+__attribute__((target("avx512f"), noinline, unused))
+static void gjbin_xor_avx512_core(u64 *dst, const u64 *a, const u64 *b, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512i x = _mm512_loadu_si512((const void *)(a + i));
+        __m512i y = _mm512_loadu_si512((const void *)(b + i));
+        _mm512_storeu_si512((void *)(dst + i), _mm512_xor_si512(x, y));
+    }
+    for (; i < n; i++) dst[i] = a[i] ^ b[i];
+}
+__attribute__((target("avx512f"), noinline, unused))
+static u64 gjbin_add_n_avx512_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
+    const __m512i ones = _mm512_set1_epi64(-1);
+    const __m512i addOne = _mm512_set1_epi64(1);
+    __mmask8 pacc = 0;
+    size_t i = 0;
+    u64 cin = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512i va = _mm512_loadu_si512((const void *)(a + i));
+        __m512i vb = _mm512_loadu_si512((const void *)(b + i));
+        __m512i sv = _mm512_add_epi64(va, vb);
+        __mmask8 gm = _mm512_cmp_epu64_mask(sv, va, _MM_CMPINT_LT);
+        pacc |= _mm512_cmpeq_epi64_mask(sv, ones);
+        __mmask8 cm = (__mmask8)((gm << 1) | (__mmask8)cin);
+        sv = _mm512_mask_add_epi64(sv, cm, sv, addOne);
+        _mm512_storeu_si512((void *)(r + i), sv);
+        cin = (u64)(gm >> 7);
+    }
+    if (pacc) return ~0ULL;
+    for (; i < n; i++) {
+        u128 t = (u128)a[i] + b[i] + cin;
+        r[i] = (u64)t; cin = (u64)(t >> 64);
+    }
+    return cin;
+}
+__attribute__((target("avx512f"), noinline, unused))
+static u64 gjbin_sub_n_avx512_core(u64 *r, const u64 *a, const u64 *b, size_t n) {
+    const __m512i one = _mm512_set1_epi64(1);
+    __mmask8 pacc = 0;
+    size_t i = 0;
+    u64 bin = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512i va = _mm512_loadu_si512((const void *)(a + i));
+        __m512i vb = _mm512_loadu_si512((const void *)(b + i));
+        __m512i dv = _mm512_sub_epi64(va, vb);
+        __mmask8 gm = _mm512_cmp_epu64_mask(va, vb, _MM_CMPINT_LT);
+        pacc |= _mm512_cmpeq_epi64_mask(dv, _mm512_setzero_si512());
+        __mmask8 cm = (__mmask8)((gm << 1) | (__mmask8)bin);
+        dv = _mm512_mask_sub_epi64(dv, cm, dv, one);
+        _mm512_storeu_si512((void *)(r + i), dv);
+        bin = (u64)(gm >> 7);
+    }
+    if (pacc) return ~0ULL;
+    for (; i < n; i++) {
+        u64 av = a[i], bv = b[i];
+        u64 t = av - bv; u64 b1 = (av < bv);
+        u64 t2 = t - bin; u64 b2 = (t < bin);
+        r[i] = t2; bin = b1 | b2;
+    }
+    return bin;
+}
+__attribute__((target("avx2"), noinline, unused))
+static void gjbin_shl_bits_avx2_core(u64 *dst, const u64 *src, size_t n, int bs) {
+    __m256i vbs = _mm256_set1_epi64x((long long)bs);
+    __m256i vrb = _mm256_set1_epi64x((long long)(64 - bs));
+    dst[0] = src[0] << bs;
+    size_t i = 1;
+    for (; i + 4 <= n; i += 4) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(src + i));
+        __m256i p = _mm256_loadu_si256((const __m256i *)(const void *)(src + i - 1));
+        __m256i o = _mm256_or_si256(_mm256_sllv_epi64(v, vbs), _mm256_srlv_epi64(p, vrb));
+        _mm256_storeu_si256((__m256i *)(void *)(dst + i), o);
+    }
+    for (; i < n; i++) dst[i] = (src[i] << bs) | (src[i - 1] >> (64 - bs));
+    dst[n] = src[n - 1] >> (64 - bs);
+}
+__attribute__((target("avx2"), noinline, unused))
+static void gjbin_shr_bits_avx2_core(u64 *dst, const u64 *src, size_t n, int bs) {
+    __m256i vbs = _mm256_set1_epi64x((long long)bs);
+    __m256i vrb = _mm256_set1_epi64x((long long)(64 - bs));
+    size_t i = 0;
+    for (; i + 4 < n; i += 4) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(src + i));
+        __m256i hi = _mm256_loadu_si256((const __m256i *)(const void *)(src + i + 1));
+        __m256i o = _mm256_or_si256(_mm256_srlv_epi64(v, vbs), _mm256_sllv_epi64(hi, vrb));
+        _mm256_storeu_si256((__m256i *)(void *)(dst + i), o);
+    }
+    for (; i + 1 < n; i++) dst[i] = (src[i] >> bs) | (src[i + 1] << (64 - bs));
+    dst[n - 1] = src[n - 1] >> bs;
+}
+__attribute__((target("avx512f"), noinline, unused))
+static void gjbin_shl_bits_avx512_core(u64 *dst, const u64 *src, size_t n, int bs) {
+    __m512i vbs = _mm512_set1_epi64((long long)bs);
+    __m512i vrb = _mm512_set1_epi64((long long)(64 - bs));
+    dst[0] = src[0] << bs;
+    size_t i = 1;
+    for (; i + 8 <= n; i += 8) {
+        __m512i v = _mm512_loadu_si512((const void *)(src + i));
+        __m512i p = _mm512_loadu_si512((const void *)(src + i - 1));
+        __m512i o = _mm512_or_si512(_mm512_sllv_epi64(v, vbs), _mm512_srlv_epi64(p, vrb));
+        _mm512_storeu_si512((void *)(dst + i), o);
+    }
+    for (; i < n; i++) dst[i] = (src[i] << bs) | (src[i - 1] >> (64 - bs));
+    dst[n] = src[n - 1] >> (64 - bs);
+}
+__attribute__((target("avx512f"), noinline, unused))
+static void gjbin_shr_bits_avx512_core(u64 *dst, const u64 *src, size_t n, int bs) {
+    __m512i vbs = _mm512_set1_epi64((long long)bs);
+    __m512i vrb = _mm512_set1_epi64((long long)(64 - bs));
+    size_t i = 0;
+    for (; i + 8 < n; i += 8) {
+        __m512i v = _mm512_loadu_si512((const void *)(src + i));
+        __m512i hi = _mm512_loadu_si512((const void *)(src + i + 1));
+        __m512i o = _mm512_or_si512(_mm512_srlv_epi64(v, vbs), _mm512_sllv_epi64(hi, vrb));
+        _mm512_storeu_si512((void *)(dst + i), o);
+    }
+    for (; i + 1 < n; i++) dst[i] = (src[i] >> bs) | (src[i + 1] << (64 - bs));
+    dst[n - 1] = src[n - 1] >> bs;
+}
+#endif // x86_64 SIMD
+
+typedef u64 (*GjBinAddSubFn)(u64 *, const u64 *, const u64 *, size_t);
+typedef void (*GjBinXorFn)(u64 *, const u64 *, const u64 *, size_t);
+typedef void (*GjBinShiftFn)(u64 *, const u64 *, size_t, int);
+struct GjBinAddSubDesc { int backend; const char *name; size_t minLimbs; GjBinAddSubFn fn; };
+struct GjBinXorDesc { int backend; const char *name; size_t minLimbs; GjBinXorFn fn; };
+struct GjBinShiftDesc { int backend; const char *name; size_t minLimbs; GjBinShiftFn fn; };
+
+static const GjBinAddSubDesc GJ_ADD_TABLE[] = {
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+    {gjcpu::BE_AVX512, "avx512", GJBIN_AVX512_MIN, gjbin_add_n_avx512_core},
+    {gjcpu::BE_AVX2,   "avx2",   GJBIN_AVX2_MIN,   gjbin_add_n_avx2_core},
+    {gjcpu::BE_SSE2,   "sse2",   GJBIN_SSE2_MIN,   gjbin_add_n_sse2_core},
+#endif
+    {gjcpu::BE_SCALAR, "scalar", 0,                gjbin_scalar_add_n},
+};
+static const GjBinAddSubDesc GJ_SUB_TABLE[] = {
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+    {gjcpu::BE_AVX512, "avx512", GJBIN_AVX512_MIN, gjbin_sub_n_avx512_core},
+    {gjcpu::BE_AVX2,   "avx2",   GJBIN_AVX2_MIN,   gjbin_sub_n_avx2_core},
+    {gjcpu::BE_SSE2,   "sse2",   GJBIN_SSE2_MIN,   gjbin_sub_n_sse2_core},
+#endif
+    {gjcpu::BE_SCALAR, "scalar", 0,                gjbin_scalar_sub_n},
+};
+static const GjBinXorDesc GJ_XOR_TABLE[] = {
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+    {gjcpu::BE_AVX512, "avx512", GJBIN_XOR_AVX512_MIN, gjbin_xor_avx512_core},
+    {gjcpu::BE_AVX2,   "avx2",   GJBIN_XOR_AVX2_MIN,   gjbin_xor_avx2_core},
+    {gjcpu::BE_AVX1,   "avx1",   GJBIN_XOR_AVX1_MIN,   gjbin_xor_avx1_core},
+    {gjcpu::BE_SSE2,   "sse2",   GJBIN_XOR_SSE2_MIN,   gjbin_xor_sse2_core},
+#endif
+    {gjcpu::BE_SCALAR, "scalar", 0,                    gjbin_scalar_xor_bits},
+};
+static const GjBinShiftDesc GJ_SHL_TABLE[] = {
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+    {gjcpu::BE_AVX512, "avx512", GJBIN_SHIFT_AVX512_MIN, gjbin_shl_bits_avx512_core},
+    {gjcpu::BE_AVX2,   "avx2",   GJBIN_SHIFT_AVX2_MIN,   gjbin_shl_bits_avx2_core},
+#endif
+    {gjcpu::BE_SCALAR, "scalar", 0,                      gjbin_scalar_shl_bits},
+};
+static const GjBinShiftDesc GJ_SHR_TABLE[] = {
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+    {gjcpu::BE_AVX512, "avx512", GJBIN_SHIFT_AVX512_MIN, gjbin_shr_bits_avx512_core},
+    {gjcpu::BE_AVX2,   "avx2",   GJBIN_SHIFT_AVX2_MIN,   gjbin_shr_bits_avx2_core},
+#endif
+    {gjcpu::BE_SCALAR, "scalar", 0,                      gjbin_scalar_shr_bits},
+};
 
 static inline u64 gjbin_add_n_fast(u64 *r, const u64 *a, const u64 *b, size_t n) {
-    if (n >= GJBIN_AVX2_MIN) {
-        u64 c = gjbin_add_n_avx2_core(r, a, b, n);
+#if GJ_WIN64_GNU_ASM
+    // Win64 的 adc 标量汇编在所有尺寸都快于当前 AVX2 进位链核，直接走它避免表分发开销。
+    return gjbin_add_n(r, a, b, n);
+#else
+    if (n <= GJBIN_SSE2_MIN) return gjbin_scalar_add_n(r, a, b, n);
+    const int be = gjcpu::activeBackend();
+    for (size_t k = 0; k < sizeof(GJ_ADD_TABLE) / sizeof(GJ_ADD_TABLE[0]); k++) {
+        const GjBinAddSubDesc &e = GJ_ADD_TABLE[k];
+        if (e.backend != be || n < e.minLimbs) continue;
+        u64 c = e.fn(r, a, b, n);
         if (c != ~0ULL) return c;
     }
-    return gjbin_add_n(r, a, b, n);
+    return gjbin_scalar_add_n(r, a, b, n);
+#endif
 }
 static inline u64 gjbin_sub_n_fast(u64 *r, const u64 *a, const u64 *b, size_t n) {
-    if (n >= GJBIN_AVX2_MIN) {
-        u64 c = gjbin_sub_n_avx2_core(r, a, b, n);
+#if GJ_WIN64_GNU_ASM
+    return gjbin_sub_n(r, a, b, n);
+#else
+    if (n <= GJBIN_SSE2_MIN) return gjbin_scalar_sub_n(r, a, b, n);
+    const int be = gjcpu::activeBackend();
+    for (size_t k = 0; k < sizeof(GJ_SUB_TABLE) / sizeof(GJ_SUB_TABLE[0]); k++) {
+        const GjBinAddSubDesc &e = GJ_SUB_TABLE[k];
+        if (e.backend != be || n < e.minLimbs) continue;
+        u64 c = e.fn(r, a, b, n);
         if (c != ~0ULL) return c;
     }
-    return gjbin_sub_n(r, a, b, n);
+    return gjbin_scalar_sub_n(r, a, b, n);
+#endif
+}
+static inline void gjbin_xor_bits(u64 *dst, const u64 *a, const u64 *b, size_t n) {
+    const int be = gjcpu::activeBackend();
+    for (size_t k = 0; k < sizeof(GJ_XOR_TABLE) / sizeof(GJ_XOR_TABLE[0]); k++) {
+        const GjBinXorDesc &e = GJ_XOR_TABLE[k];
+        if (e.backend != be || n < e.minLimbs) continue;
+        e.fn(dst, a, b, n); return;
+    }
+    gjbin_scalar_xor_bits(dst, a, b, n);
+}
+static inline void gjbin_shl_bits_fast(u64 *dst, const u64 *src, size_t n, int bs) {
+    if (bs == 0) { for (size_t i = 0; i <= n; i++) dst[i] = src[i]; return; }
+    const int be = gjcpu::activeBackend();
+    for (size_t k = 0; k < sizeof(GJ_SHL_TABLE) / sizeof(GJ_SHL_TABLE[0]); k++) {
+        const GjBinShiftDesc &e = GJ_SHL_TABLE[k];
+        if (e.backend != be || n < e.minLimbs) continue;
+        e.fn(dst, src, n, bs); return;
+    }
+    gjbin_scalar_shl_bits(dst, src, n, bs);
+}
+static inline void gjbin_shr_bits_fast(u64 *dst, const u64 *src, size_t n, int bs) {
+    if (bs == 0) { for (size_t i = 0; i < n; i++) dst[i] = src[i]; return; }
+    const int be = gjcpu::activeBackend();
+    for (size_t k = 0; k < sizeof(GJ_SHR_TABLE) / sizeof(GJ_SHR_TABLE[0]); k++) {
+        const GjBinShiftDesc &e = GJ_SHR_TABLE[k];
+        if (e.backend != be || n < e.minLimbs) continue;
+        e.fn(dst, src, n, bs); return;
+    }
+    gjbin_scalar_shr_bits(dst, src, n, bs);
 }
 #endif
 
@@ -7877,7 +8777,7 @@ inline int clz64(u64 x) {
 
 // 128/64 �޷��ų�����hi < d������ divq �� #DE���������̣�rem ���������
 inline u64 div128by64(u64 hi, u64 lo, u64 d, u64 &rem) {
-#if defined(__x86_64__) || defined(__amd64__)
+#if (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
     u64 q;
     __asm__("divq %%rcx" : "=a"(q), "=d"(rem) : "a"(lo), "d"(hi), "c"(d) : "cc");
     return q;
@@ -8010,38 +8910,6 @@ inline void parallelFor(int total, const std::function<void(int, int)> &f);
 
 namespace gjdec { BigInt parseRecArr(const u64 *ch, int k, bool allowPar = false); }
 
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-// AVX2 64-bit lane �䳤��λ��4 limb/�Σ�������λ��һ��ָ��� OR��
-__attribute__((target("avx2"), noinline, unused))
-static void gjbin_shl_bits_avx2_core(u64 *dst, const u64 *src, size_t n, int bs) {
-    __m256i vbs = _mm256_set1_epi64x((long long)bs);
-    __m256i vrb = _mm256_set1_epi64x((long long)(64 - bs));
-    dst[0] = src[0] << bs;
-    size_t i = 1;
-    for (; i + 4 <= n; i += 4) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
-        __m256i p = _mm256_loadu_si256((const __m256i *)(src + i - 1));
-        __m256i o = _mm256_or_si256(_mm256_sllv_epi64(v, vbs), _mm256_srlv_epi64(p, vrb));
-        _mm256_storeu_si256((__m256i *)(dst + i), o);
-    }
-    for (; i < n; i++) dst[i] = (src[i] << bs) | (src[i - 1] >> (64 - bs));
-    dst[n] = src[n - 1] >> (64 - bs);
-}
-__attribute__((target("avx2"), noinline, unused))
-static void gjbin_shr_bits_avx2_core(u64 *dst, const u64 *src, size_t n, int bs) {
-    __m256i vbs = _mm256_set1_epi64x((long long)bs);
-    __m256i vrb = _mm256_set1_epi64x((long long)(64 - bs));
-    size_t i = 0;
-    for (; i + 4 < n; i += 4) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
-        __m256i hi = _mm256_loadu_si256((const __m256i *)(src + i + 1));
-        __m256i o = _mm256_or_si256(_mm256_srlv_epi64(v, vbs), _mm256_sllv_epi64(hi, vrb));
-        _mm256_storeu_si256((__m256i *)(dst + i), o);
-    }
-    for (; i + 1 < n; i++) dst[i] = (src[i] >> bs) | (src[i + 1] << (64 - bs));
-    dst[n - 1] = src[n - 1] >> bs;
-}
-#endif
 
 class BigInt {
 public:
@@ -8058,6 +8926,9 @@ public:
         if (v < 0) { neg = true; u64 u = (u64)(-(v + 1)) + 1ULL; if (u) d.push_back(u); }
         else if (v) d.push_back((u64)v);
     }
+#if defined(__LP64__) && !defined(_WIN64)
+    BigInt(unsigned long long v) : neg(false) { u64 u = (u64)v; if (u) d.push_back(u); }
+#endif
     explicit BigInt(const std::string &s) : neg(false) {
         size_t i = 0;
         if (!s.empty() && (s[0] == '-' || s[0] == '+')) { neg = (s[0] == '-'); i = 1; }
@@ -8325,7 +9196,7 @@ inline int cmp(const BigInt &a, const BigInt &b) {
 inline BigInt absVal(const BigInt &a) { BigInt r = a; r.neg = false; return r; }
 inline BigInt negate(const BigInt &a) { BigInt r = a; if (!r.isZero()) r.neg = !r.neg; return r; }
 
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
 extern "C" u64 gjbin_add_n(u64 *r, const u64 *a, const u64 *b, size_t n);
 extern "C" u64 gjbin_sub_n(u64 *r, const u64 *a, const u64 *b, size_t n);
 #endif
@@ -8336,7 +9207,7 @@ __attribute__((always_inline)) inline BigInt addAbs(const BigInt &a, const BigIn
     if (na == nb) {
         if (na == 0) return r;
         r.d.resize(na);
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
         u64 carry = gjbin_add_n_fast(r.d.data(), a.d.data(), b.d.data(), na);
 #else
         u64 carry = 0;
@@ -8351,7 +9222,7 @@ __attribute__((always_inline)) inline BigInt addAbs(const BigInt &a, const BigIn
     size_t n = na < nb ? na : nb, m = na < nb ? nb : na;
     r.d.resize(m);
     u64 carry = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (n) carry = gjbin_add_n_fast(r.d.data(), a.d.data(), b.d.data(), n);
     else carry = 0;
     const GjVec &lg = (na >= nb) ? a.d : b.d;
@@ -8380,7 +9251,7 @@ __attribute__((always_inline)) inline BigInt subAbs(const BigInt &a, const BigIn
     if (na == nb) {
         if (na == 0) return r;
         r.d.resize(na);
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
         gjbin_sub_n_fast(r.d.data(), a.d.data(), b.d.data(), na);
 #else
         u64 borrow = 0;
@@ -8397,7 +9268,7 @@ __attribute__((always_inline)) inline BigInt subAbs(const BigInt &a, const BigIn
     r.d.resize(na);
     size_t n = na < nb ? na : nb;
     u64 borrow = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (n) borrow = gjbin_sub_n_fast(r.d.data(), a.d.data(), b.d.data(), n);
     else borrow = 0;
     for (size_t i = n; i < na; i++) r.d[i] = a.d[i];
@@ -8470,8 +9341,8 @@ inline BigInt shlBits(const BigInt &a, size_t s) {
     if (bs == 0) {
         if (oldn) std::memcpy(r.d.data() + ws, a.d.data(), oldn * sizeof(u64));
     } else {
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-        if (oldn >= 8) gjbin_shl_bits_avx2_core(r.d.data() + ws, a.d.data(), oldn, bs);
+#if GJ_WIN64_GNU_ASM
+        if (oldn >= GJBIN_SSE2_MIN) gjbin_shl_bits_fast(r.d.data() + ws, a.d.data(), oldn, bs);
         else
 #endif
         {
@@ -8500,8 +9371,8 @@ inline BigInt shrBits(const BigInt &a, size_t s) {
     if (bs == 0) {
         if (newn) std::memcpy(r.d.data(), a.d.data() + ws, newn * sizeof(u64));
     } else {
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-        if (newn >= 8) gjbin_shr_bits_avx2_core(r.d.data(), a.d.data() + ws, newn, bs);
+#if GJ_WIN64_GNU_ASM
+        if (newn >= GJBIN_SSE2_MIN) gjbin_shr_bits_fast(r.d.data(), a.d.data() + ws, newn, bs);
         else
 #endif
         {
@@ -8525,7 +9396,7 @@ inline BigInt shrBits(const BigInt &a, size_t s) {
 //  ��д x86-64 ����ں� (Win64 ABI, mulx + adcx + adox)
 //  ��Ҫ BMI2 + ADX (i5-12600KF �� Haswell �� CPU ����)
 // ------------------------------------------------------------
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
 extern "C" u64 gjbin_addmul1u(u64 *r, const u64 *a, size_t n, u64 b);
 extern "C" u64 gjbin_submul1u(u64 *un, const u64 *v, size_t n, u64 q);
 extern "C" u64 gjbin_submul_ret(u64 *un, const u64 *v, size_t n, u64 q);
@@ -8551,13 +9422,14 @@ extern "C" void gjbin_mul_basecase_g3(u64 *r, const u64 *a, size_t na, const u64
 extern "C" void gjbin_mul_basecase_g4(u64 *r, const u64 *a, size_t na, const u64 *b, size_t nb);
 extern "C" void gjbin_mul_basecase_g5(u64 *r, const u64 *a, size_t na, const u64 *b, size_t nb);
 
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
 // u64 gjbin_addmul1u(u64 *r, const u64 *a, size_t n, u64 b)\n"
 // Win64: rcx=r, rdx=a, r8=n, r9=b -> rax=carry ; r[0..n) += a[0..n)*b\n"
-".weak gjbin_addmul1u\n"
-"gjbin_addmul1u:\n"
+".weak gjasm_addmul1u\n"
+"gjasm_addmul1u:\n"
 "push rbx\n"
 "push rdi\n"
 "mov rbx, rcx\n"
@@ -12763,9 +13635,9 @@ __asm__(
 "pop r12\n"
 "pop rdi\n"
 "ret\n"
-".globl gjbin_kara_finish\n"
-".weak gjbin_kara_finish\n"
-"gjbin_kara_finish:\n"
+".globl gjasm_kara_finish\n"
+".weak gjasm_kara_finish\n"
+"gjasm_kara_finish:\n"
 "push rbx\n"
 "push rbp\n"
 "push rdi\n"
@@ -14285,14 +15157,16 @@ __asm__(
 "pop rbx\n"
 "ret\n"
 ".att_syntax prefix\n");
+#endif
 
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
 // void gjbin_mul_basecase(u64 *r, const u64 *a, size_t na, const u64 *b, size_t nb)\n"
 // Win64: rcx=r, rdx=a, r8=na, r9=b, [rsp+40]=nb\n"
-".weak gjbin_mul_basecase\n"
-"gjbin_mul_basecase:\n"
+".weak gjasm_mul_basecase\n"
+"gjasm_mul_basecase:\n"
 "push rbx\n"
 "push rbp\n"
 "push rdi\n"
@@ -14605,6 +15479,7 @@ __asm__(
 ".long .Lmb_tc6-.Lmb_tab\n"
 ".long .Lmb_tc7-.Lmb_tab\n"
 ".att_syntax prefix\n");
+#endif
 // �ӷ����ں�: r[0..n) = a[0..n) + b[0..n) + cin�����ؽ�λ (0/1)
 // Win64: rcx=r, rdx=a, r8=b, r9=n, [rsp+40]=cin
 extern "C" u64 gjbin_add_nc(u64 *r, const u64 *a, const u64 *b, size_t n, u64 cin);
@@ -14613,17 +15488,20 @@ extern "C" u64 gjbin_add_n(u64 *r, const u64 *a, const u64 *b, size_t n);
 extern "C" u64 gjbin_sub_nc(u64 *r, const u64 *a, const u64 *b, size_t n, u64 bin);
 extern "C" u64 gjbin_sub_n(u64 *r, const u64 *a, const u64 *b, size_t n);
 
+#if GJ_WIN64_GNU_ASM && !defined(GJ_BIN_USE_GJ_ASM)
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
 // �ĸ��������Զ���չ����8 limb/�飬������ call��lea/dec/jnz ���ƻ� CF��
 ".weak gjbin_add_nc\n""gjbin_add_nc:\n""mov r10, qword ptr [rsp+40]\n""mov r11, r9\n""and r11d, 7\n""shr r9, 3\n""test r11, r11\n""jz .Lgjbin_add_nc_norem\n""test r9, r9\n""jz .Lgjbin_add_nc_remonly\n""bt r10, 0\n"".Lgjbin_add_nc_rem:\n""mov rax, qword ptr [rdx]\n""adc rax, qword ptr [r8]\n""mov qword ptr [rcx], rax\n""lea rdx, [rdx+8]\n""lea r8, [r8+8]\n""lea rcx, [rcx+8]\n""dec r11\n""jnz .Lgjbin_add_nc_rem\n""jmp .Lgjbin_add_nc_grp\n"".Lgjbin_add_nc_remonly:\n""bt r10, 0\n"".Lgjbin_add_nc_rem2:\n""mov rax, qword ptr [rdx]\n""adc rax, qword ptr [r8]\n""mov qword ptr [rcx], rax\n""lea rdx, [rdx+8]\n""lea r8, [r8+8]\n""lea rcx, [rcx+8]\n""dec r11\n""jnz .Lgjbin_add_nc_rem2\n""jmp .Lgjbin_add_nc_done\n"".Lgjbin_add_nc_norem:\n""test r9, r9\n""jz .Lgjbin_add_nc_zero\n""bt r10, 0\n"".Lgjbin_add_nc_grp:\n""mov rax, qword ptr [rdx+0]\n""adc rax, qword ptr [r8+0]\n""mov qword ptr [rcx+0], rax\n""mov rax, qword ptr [rdx+8]\n""adc rax, qword ptr [r8+8]\n""mov qword ptr [rcx+8], rax\n""mov rax, qword ptr [rdx+16]\n""adc rax, qword ptr [r8+16]\n""mov qword ptr [rcx+16], rax\n""mov rax, qword ptr [rdx+24]\n""adc rax, qword ptr [r8+24]\n""mov qword ptr [rcx+24], rax\n""mov rax, qword ptr [rdx+32]\n""adc rax, qword ptr [r8+32]\n""mov qword ptr [rcx+32], rax\n""mov rax, qword ptr [rdx+40]\n""adc rax, qword ptr [r8+40]\n""mov qword ptr [rcx+40], rax\n""mov rax, qword ptr [rdx+48]\n""adc rax, qword ptr [r8+48]\n""mov qword ptr [rcx+48], rax\n""mov rax, qword ptr [rdx+56]\n""adc rax, qword ptr [r8+56]\n""mov qword ptr [rcx+56], rax\n""lea rdx, [rdx+64]\n""lea r8, [r8+64]\n""lea rcx, [rcx+64]\n""dec r9\n""jnz .Lgjbin_add_nc_grp\n""jmp .Lgjbin_add_nc_done\n"".Lgjbin_add_nc_zero:\n""bt r10, 0\n"".Lgjbin_add_nc_done:\n""setc al\n""movzx eax, al\n""ret\n"".weak gjbin_add_n\n""gjbin_add_n:\n""xor r10d, r10d\n""mov r11, r9\n""and r11d, 7\n""shr r9, 3\n""test r11, r11\n""jz .Lgjbin_add_n_norem\n""test r9, r9\n""jz .Lgjbin_add_n_remonly\n""bt r10, 0\n"".Lgjbin_add_n_rem:\n""mov rax, qword ptr [rdx]\n""adc rax, qword ptr [r8]\n""mov qword ptr [rcx], rax\n""lea rdx, [rdx+8]\n""lea r8, [r8+8]\n""lea rcx, [rcx+8]\n""dec r11\n""jnz .Lgjbin_add_n_rem\n""jmp .Lgjbin_add_n_grp\n"".Lgjbin_add_n_remonly:\n""bt r10, 0\n"".Lgjbin_add_n_rem2:\n""mov rax, qword ptr [rdx]\n""adc rax, qword ptr [r8]\n""mov qword ptr [rcx], rax\n""lea rdx, [rdx+8]\n""lea r8, [r8+8]\n""lea rcx, [rcx+8]\n""dec r11\n""jnz .Lgjbin_add_n_rem2\n""jmp .Lgjbin_add_n_done\n"".Lgjbin_add_n_norem:\n""test r9, r9\n""jz .Lgjbin_add_n_zero\n""bt r10, 0\n"".Lgjbin_add_n_grp:\n""mov rax, qword ptr [rdx+0]\n""adc rax, qword ptr [r8+0]\n""mov qword ptr [rcx+0], rax\n""mov rax, qword ptr [rdx+8]\n""adc rax, qword ptr [r8+8]\n""mov qword ptr [rcx+8], rax\n""mov rax, qword ptr [rdx+16]\n""adc rax, qword ptr [r8+16]\n""mov qword ptr [rcx+16], rax\n""mov rax, qword ptr [rdx+24]\n""adc rax, qword ptr [r8+24]\n""mov qword ptr [rcx+24], rax\n""mov rax, qword ptr [rdx+32]\n""adc rax, qword ptr [r8+32]\n""mov qword ptr [rcx+32], rax\n""mov rax, qword ptr [rdx+40]\n""adc rax, qword ptr [r8+40]\n""mov qword ptr [rcx+40], rax\n""mov rax, qword ptr [rdx+48]\n""adc rax, qword ptr [r8+48]\n""mov qword ptr [rcx+48], rax\n""mov rax, qword ptr [rdx+56]\n""adc rax, qword ptr [r8+56]\n""mov qword ptr [rcx+56], rax\n""lea rdx, [rdx+64]\n""lea r8, [r8+64]\n""lea rcx, [rcx+64]\n""dec r9\n""jnz .Lgjbin_add_n_grp\n""jmp .Lgjbin_add_n_done\n"".Lgjbin_add_n_zero:\n""bt r10, 0\n"".Lgjbin_add_n_done:\n""setc al\n""movzx eax, al\n""ret\n"".weak gjbin_sub_nc\n""gjbin_sub_nc:\n""mov r10, qword ptr [rsp+40]\n""mov r11, r9\n""and r11d, 7\n""shr r9, 3\n""test r11, r11\n""jz .Lgjbin_sub_nc_norem\n""test r9, r9\n""jz .Lgjbin_sub_nc_remonly\n""bt r10, 0\n"".Lgjbin_sub_nc_rem:\n""mov rax, qword ptr [rdx]\n""sbb rax, qword ptr [r8]\n""mov qword ptr [rcx], rax\n""lea rdx, [rdx+8]\n""lea r8, [r8+8]\n""lea rcx, [rcx+8]\n""dec r11\n""jnz .Lgjbin_sub_nc_rem\n""jmp .Lgjbin_sub_nc_grp\n"".Lgjbin_sub_nc_remonly:\n""bt r10, 0\n"".Lgjbin_sub_nc_rem2:\n""mov rax, qword ptr [rdx]\n""sbb rax, qword ptr [r8]\n""mov qword ptr [rcx], rax\n""lea rdx, [rdx+8]\n""lea r8, [r8+8]\n""lea rcx, [rcx+8]\n""dec r11\n""jnz .Lgjbin_sub_nc_rem2\n""jmp .Lgjbin_sub_nc_done\n"".Lgjbin_sub_nc_norem:\n""test r9, r9\n""jz .Lgjbin_sub_nc_zero\n""bt r10, 0\n"".Lgjbin_sub_nc_grp:\n""mov rax, qword ptr [rdx+0]\n""sbb rax, qword ptr [r8+0]\n""mov qword ptr [rcx+0], rax\n""mov rax, qword ptr [rdx+8]\n""sbb rax, qword ptr [r8+8]\n""mov qword ptr [rcx+8], rax\n""mov rax, qword ptr [rdx+16]\n""sbb rax, qword ptr [r8+16]\n""mov qword ptr [rcx+16], rax\n""mov rax, qword ptr [rdx+24]\n""sbb rax, qword ptr [r8+24]\n""mov qword ptr [rcx+24], rax\n""mov rax, qword ptr [rdx+32]\n""sbb rax, qword ptr [r8+32]\n""mov qword ptr [rcx+32], rax\n""mov rax, qword ptr [rdx+40]\n""sbb rax, qword ptr [r8+40]\n""mov qword ptr [rcx+40], rax\n""mov rax, qword ptr [rdx+48]\n""sbb rax, qword ptr [r8+48]\n""mov qword ptr [rcx+48], rax\n""mov rax, qword ptr [rdx+56]\n""sbb rax, qword ptr [r8+56]\n""mov qword ptr [rcx+56], rax\n""lea rdx, [rdx+64]\n""lea r8, [r8+64]\n""lea rcx, [rcx+64]\n""dec r9\n""jnz .Lgjbin_sub_nc_grp\n""jmp .Lgjbin_sub_nc_done\n"".Lgjbin_sub_nc_zero:\n""bt r10, 0\n"".Lgjbin_sub_nc_done:\n""setc al\n""movzx eax, al\n""ret\n"".weak gjbin_sub_n\n""gjbin_sub_n:\n""xor r10d, r10d\n""mov r11, r9\n""and r11d, 7\n""shr r9, 3\n""test r11, r11\n""jz .Lgjbin_sub_n_norem\n""test r9, r9\n""jz .Lgjbin_sub_n_remonly\n""bt r10, 0\n"".Lgjbin_sub_n_rem:\n""mov rax, qword ptr [rdx]\n""sbb rax, qword ptr [r8]\n""mov qword ptr [rcx], rax\n""lea rdx, [rdx+8]\n""lea r8, [r8+8]\n""lea rcx, [rcx+8]\n""dec r11\n""jnz .Lgjbin_sub_n_rem\n""jmp .Lgjbin_sub_n_grp\n"".Lgjbin_sub_n_remonly:\n""bt r10, 0\n"".Lgjbin_sub_n_rem2:\n""mov rax, qword ptr [rdx]\n""sbb rax, qword ptr [r8]\n""mov qword ptr [rcx], rax\n""lea rdx, [rdx+8]\n""lea r8, [r8+8]\n""lea rcx, [rcx+8]\n""dec r11\n""jnz .Lgjbin_sub_n_rem2\n""jmp .Lgjbin_sub_n_done\n"".Lgjbin_sub_n_norem:\n""test r9, r9\n""jz .Lgjbin_sub_n_zero\n""bt r10, 0\n"".Lgjbin_sub_n_grp:\n""mov rax, qword ptr [rdx+0]\n""sbb rax, qword ptr [r8+0]\n""mov qword ptr [rcx+0], rax\n""mov rax, qword ptr [rdx+8]\n""sbb rax, qword ptr [r8+8]\n""mov qword ptr [rcx+8], rax\n""mov rax, qword ptr [rdx+16]\n""sbb rax, qword ptr [r8+16]\n""mov qword ptr [rcx+16], rax\n""mov rax, qword ptr [rdx+24]\n""sbb rax, qword ptr [r8+24]\n""mov qword ptr [rcx+24], rax\n""mov rax, qword ptr [rdx+32]\n""sbb rax, qword ptr [r8+32]\n""mov qword ptr [rcx+32], rax\n""mov rax, qword ptr [rdx+40]\n""sbb rax, qword ptr [r8+40]\n""mov qword ptr [rcx+40], rax\n""mov rax, qword ptr [rdx+48]\n""sbb rax, qword ptr [r8+48]\n""mov qword ptr [rcx+48], rax\n""mov rax, qword ptr [rdx+56]\n""sbb rax, qword ptr [r8+56]\n""mov qword ptr [rcx+56], rax\n""lea rdx, [rdx+64]\n""lea r8, [r8+64]\n""lea rcx, [rcx+64]\n""dec r9\n""jnz .Lgjbin_sub_n_grp\n""jmp .Lgjbin_sub_n_done\n"".Lgjbin_sub_n_zero:\n""bt r10, 0\n"".Lgjbin_sub_n_done:\n""setc al\n""movzx eax, al\n""ret\n"".att_syntax prefix\n");
+#endif
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
-".weak gjbin_mul_1\n"
+".weak gjasm_mul_1\n"
 ".p2align 5\n"
-"gjbin_mul_1:\n"
+"gjasm_mul_1:\n"
 "test r8, r8\n"
 "jz .Lmul1p_zero\n"
 "push rdi\n"
@@ -14724,30 +15602,74 @@ __asm__(
 "xor eax, eax\n"
 "ret\n"
 ".att_syntax prefix\n");
+#endif
 
 #endif
 
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
 // u64 gjbin_submul1u(u64 *un, const u64 *v, size_t n, u64 q)
 // Win64: rcx=un, rdx=v, r8=n, r9=q; un[0..n+1) -= q*v[0..n); �������ս�λ
-".weak gjbin_submul1u\n""gjbin_submul1u:\n"
+".weak gjasm_submul1u\n""gjasm_submul1u:\n"
 "push rbx\n""push rsi\n""push rdi\n"
 "mov rdi, rcx\n""mov r10, rdx\n""mov rdx, r9\n""mov rcx, r8\n"
-"xor r9d, r9d\n""xor esi, esi\n""xor ebx, ebx\n"
+"mov rbx, rcx\n""and rbx, 7\n""shr rcx, 3\n"
+"xor r9d, r9d\n""xor esi, esi\n"
 "stc\n"
-"jrcxz .Lsm1f_end\n"
-".Lsm1f_loop:\n"
+"jrcxz .Lsm1f_nzero\n"
+"jmp .Lsm1f_loop8\n"
+".Lsm1f_nzero:\n"
+"jmp .Lsm1f_setrem\n"
+".Lsm1f_loop8:\n"
+"mulx r11, rax, qword ptr [r10+0]\n"
+"adox rax, r9\n"
+"mov r9, qword ptr [rdi+0]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi+0], r9\n" "mov r9, r11\n"
+"mulx r11, rax, qword ptr [r10+8]\n"
+"adox rax, r9\n"
+"mov r9, qword ptr [rdi+8]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi+8], r9\n" "mov r9, r11\n"
+"mulx r11, rax, qword ptr [r10+16]\n"
+"adox rax, r9\n"
+"mov r9, qword ptr [rdi+16]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi+16], r9\n" "mov r9, r11\n"
+"mulx r11, rax, qword ptr [r10+24]\n"
+"adox rax, r9\n"
+"mov r9, qword ptr [rdi+24]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi+24], r9\n" "mov r9, r11\n"
+"mulx r11, rax, qword ptr [r10+32]\n"
+"adox rax, r9\n"
+"mov r9, qword ptr [rdi+32]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi+32], r9\n" "mov r9, r11\n"
+"mulx r11, rax, qword ptr [r10+40]\n"
+"adox rax, r9\n"
+"mov r9, qword ptr [rdi+40]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi+40], r9\n" "mov r9, r11\n"
+"mulx r11, rax, qword ptr [r10+48]\n"
+"adox rax, r9\n"
+"mov r9, qword ptr [rdi+48]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi+48], r9\n" "mov r9, r11\n"
+"mulx r11, rax, qword ptr [r10+56]\n"
+"adox rax, r9\n"
+"mov r9, qword ptr [rdi+56]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi+56], r9\n" "mov r9, r11\n"
+"lea r10, [r10+64]\n""lea rdi, [rdi+64]\n""lea rcx, [rcx-1]\n"
+"jrcxz .Lsm1f_after8\n""jmp .Lsm1f_loop8\n"
+".Lsm1f_after8:\n"
+"mov rcx, rbx\n""jrcxz .Lsm1f_a8end\n""jmp .Lsm1f_rem\n"
+".Lsm1f_a8end:\n""jmp .Lsm1f_end\n"
+".Lsm1f_setrem:\n"
+"mov rcx, rbx\n""jrcxz .Lsm1f_srend\n""jmp .Lsm1f_rem\n"
+".Lsm1f_srend:\n""jmp .Lsm1f_end\n"
+".Lsm1f_rem:\n"
 "mulx r11, rax, qword ptr [r10]\n"
 "adox rax, r9\n"
-"mov rbx, qword ptr [rdi]\n"
-"not rax\n"
-"adcx rbx, rax\n"
-"mov qword ptr [rdi], rbx\n"
-"mov r9, r11\n"
+"mov r9, qword ptr [rdi]\n"
+"not rax\n" "adcx r9, rax\n" "mov qword ptr [rdi], r9\n" "mov r9, r11\n"
 "lea r10, [r10+8]\n""lea rdi, [rdi+8]\n""lea rcx, [rcx-1]\n"
-"jrcxz .Lsm1f_end\n""jmp .Lsm1f_loop\n"
+"jrcxz .Lsm1f_end\n""jmp .Lsm1f_rem\n"
 ".Lsm1f_end:\n"
 "adox r9, rsi\n"
 "mov rbx, qword ptr [rdi]\n"
@@ -14757,14 +15679,16 @@ __asm__(
 "setnc al\n""movzx eax, al\n"
 "pop rdi\n""pop rsi\n""pop rbx\n""ret\n"
 ".att_syntax prefix\n");
+#endif
 
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
 // u64 gjbin_submul_ret(u64 *un, const u64 *v, size_t n, u64 q)
 // un[0..n) -= q*v[0..n); ����Ӧ�ٴ� un[n] ��ȥ�Ľ�λ/�߻� (���� un[n])
-".weak gjbin_submul_ret\n"
-"gjbin_submul_ret:\n"
+".weak gjasm_submul_ret\n"
+"gjasm_submul_ret:\n"
 "push rbx\n"
 "push rdi\n"
 "mov rdi, rcx\n"
@@ -14874,38 +15798,41 @@ __asm__(
 "pop rbx\n"
 "ret\n"
 " .att_syntax prefix\n");
+#endif
 inline void mulRaw(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r) {
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-    // ��д��� mulx/adcx/adox �� (na==nb ʱ�ڲ��� gjbin_addmul1u ���н�λ)
-    if (na == nb) {
-        switch (nb) {
-            case 5: gjbin_mul_basecase_sq5(r, a, na, b, nb); return;
-            case 6: gjbin_mul_basecase_sq6(r, a, na, b, nb); return;
-            case 7: gjbin_mul_basecase_sq7(r, a, na, b, nb); return;
-            case 8: gjbin_mul_basecase_sq8(r, a, na, b, nb); return;
-            case 9: gjbin_mul_basecase_sq9(r, a, na, b, nb); return;
-            case 10: gjbin_mul_basecase_sq10(r, a, na, b, nb); return;
-            case 11: gjbin_mul_basecase_sq11(r, a, na, b, nb); return;
-            case 12: gjbin_mul_basecase_sq12(r, a, na, b, nb); return;
-            case 13: gjbin_mul_basecase_sq13(r, a, na, b, nb); return;
-            case 14: gjbin_mul_basecase_sq14(r, a, na, b, nb); return;
-            case 25: gjbin_mul_basecase_sq25(r, a, na, b, nb); return;
-            case 26: gjbin_mul_basecase_sq26(r, a, na, b, nb); return;
-            case 27: gjbin_mul_basecase_sq27(r, a, na, b, nb); return;
-            case 28: gjbin_mul_basecase_sq28(r, a, na, b, nb); return;
+#if GJ_WIN64_GNU_ASM
+    if (gjcpu::hasBmi2() && gjcpu::hasAdx()) {
+        if (na == nb) {
+            switch (nb) {
+                case 5: gjbin_mul_basecase_sq5(r, a, na, b, nb); return;
+                case 6: gjbin_mul_basecase_sq6(r, a, na, b, nb); return;
+                case 7: gjbin_mul_basecase_sq7(r, a, na, b, nb); return;
+                case 8: gjbin_mul_basecase_sq8(r, a, na, b, nb); return;
+                case 9: gjbin_mul_basecase_sq9(r, a, na, b, nb); return;
+                case 10: gjbin_mul_basecase_sq10(r, a, na, b, nb); return;
+                case 11: gjbin_mul_basecase_sq11(r, a, na, b, nb); return;
+                case 12: gjbin_mul_basecase_sq12(r, a, na, b, nb); return;
+                case 13: gjbin_mul_basecase_sq13(r, a, na, b, nb); return;
+                case 14: gjbin_mul_basecase_sq14(r, a, na, b, nb); return;
+                case 25: gjbin_mul_basecase_sq25(r, a, na, b, nb); return;
+                case 26: gjbin_mul_basecase_sq26(r, a, na, b, nb); return;
+                case 27: gjbin_mul_basecase_sq27(r, a, na, b, nb); return;
+                case 28: gjbin_mul_basecase_sq28(r, a, na, b, nb); return;
+            }
         }
-    }
-    if (nb >= 8 && nb < 48) {
-        switch (nb >> 3) {
-            case 1: gjbin_mul_basecase_g1(r, a, na, b, nb); return;
-            case 2: gjbin_mul_basecase_g2(r, a, na, b, nb); return;
-            case 3: gjbin_mul_basecase_g3(r, a, na, b, nb); return;
-            case 4: gjbin_mul_basecase_g4(r, a, na, b, nb); return;
-            case 5: gjbin_mul_basecase_g5(r, a, na, b, nb); return;
+        if (nb >= 8 && nb < 48) {
+            switch (nb >> 3) {
+                case 1: gjbin_mul_basecase_g1(r, a, na, b, nb); return;
+                case 2: gjbin_mul_basecase_g2(r, a, na, b, nb); return;
+                case 3: gjbin_mul_basecase_g3(r, a, na, b, nb); return;
+                case 4: gjbin_mul_basecase_g4(r, a, na, b, nb); return;
+                case 5: gjbin_mul_basecase_g5(r, a, na, b, nb); return;
+            }
         }
+        gjasm_mul_basecase(r, a, na, b, nb);
+        return;
     }
-    gjbin_mul_basecase(r, a, na, b, nb);
-#else
+#endif
     std::memset(r, 0, (na + nb) * sizeof(u64));
     for (size_t i = 0; i < na; i++) {
         u64 ai = a[i];
@@ -14913,22 +15840,20 @@ inline void mulRaw(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r) {
         size_t j = 0;
         for (; j < nb; j++) {
             u128 cur = (u128)ai * b[j] + r[i + j] + carry;
-            r[i + j] = (u64)cur; carry = (u64)(cur >> 64);
+            r[i + j] = (u64)cur;
+            carry = (u64)(cur >> 64);
         }
         size_t k = i + j;
         while (carry) {
             u128 cur = (u128)r[k] + carry;
-            r[k] = (u64)cur; carry = (u64)(cur >> 64); k++;
+            r[k] = (u64)cur;
+            carry = (u64)(cur >> 64);
+            k++;
         }
     }
-#endif
 }
-
-// ƽ��: r[0..2n) = a[0..n)^2   (n>=1)
-// �Գ���: ֻ�������� offdiag = sum_{i<j} a_i*a_j*B^(i+j) (ÿ��һ�λ�� addmul1u, �� n(n-1)/2 limb ��),
-//         ������� 2, ���ӶԽ� a_i^2
 inline void sqrRaw(const u64 *a, size_t n, u64 *r) {
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     std::memset(r, 0, 2 * n * sizeof(u64));
     for (size_t i = 0; i + 1 < n; i++) {
         u64 c = gjbin_addmul1u(r + 2 * i + 1, a + i + 1, n - i - 1, a[i]);
@@ -14981,6 +15906,12 @@ inline void sqrRaw(const u64 *a, size_t n, u64 *r) {
 #ifndef GJBIN_KPAR_MAX
 #define GJBIN_KPAR_MAX 220
 #endif
+// Build-time hard switch: when set to 1 no worker threads are created and all
+// parallel dispatch helpers take their serial path. Unlike tuning PAR_MIN,
+// this also covers unbalanced chunked multiplication and allocation shapes.
+#ifndef GJBIN_DISABLE_PAR
+#define GJBIN_DISABLE_PAR 0
+#endif
 
 #ifndef GJBIN_SQR_KARA_THRESH
 #define GJBIN_SQR_KARA_THRESH 56
@@ -14993,7 +15924,7 @@ namespace gjmul {
 
 // dst[0..dn) += src[0..sn)   (sn <= dn)
 inline void addInto(u64 *dst, size_t dn, const u64 *src, size_t sn) {
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (sn) {
         u64 carry = gjbin_add_n(dst, dst, src, sn);
         size_t i = sn;
@@ -15025,7 +15956,7 @@ inline void addInto(u64 *dst, size_t dn, const u64 *src, size_t sn) {
 
 // dst[0..dn) -= src[0..sn)   (�ٶ� dst >= src)
 inline void subFrom(u64 *dst, size_t dn, const u64 *src, size_t sn) {
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (sn) {
         u64 borrow = gjbin_sub_n(dst, dst, src, sn);
         size_t i = sn;
@@ -15059,7 +15990,7 @@ inline void sumHalvesP(const u64 *x, size_t h, size_t t, u64 *out) {
     // t = ceil(n/2) >= h��out[0..t) = x[0..h) + x[h..h+t) (x ���㴦�� 0)
     if (h) std::memcpy(out, x, h * sizeof(u64));
     for (size_t i = h; i < t; i++) out[i] = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     u64 carry = t ? gjbin_add_n(out, out, x + h, t) : 0;
 #else
     u64 carry = 0;
@@ -15079,14 +16010,44 @@ inline void sumHalvesP(const u64 *x, size_t h, size_t t, u64 *out) {
 // ---- arena �� Karatsuba: �����м�����ȡ�Ե��÷������ sc �ݴ���, �ݹ����� new ----
 // �ݴ�������: ÿһ��ռ�� 2h + 2t + (2m+2) + 2m (�� + m), �ݹ���� log2 => Լ 8*min(na,nb)+256 limb
 inline void karaEqParImpl(const u64 *a, const u64 *b, size_t n, u64 *r, u64 *sc);
+#if !GJ_WIN64_GNU_ASM
+extern "C" void gjbin_kara_a26(const u64 *a, const u64 *b, u64 *r, u64 *sc) {
+    (void)sc;
+    std::memset(r, 0, 52 * sizeof(u64));
+    for (size_t i = 0; i < 26; i++) {
+        u64 carry = 0;
+        for (size_t j = 0; j < 26; j++) {
+            u128 cur = (u128)a[i] * b[j] + r[i + j] + carry;
+            r[i + j] = (u64)cur; carry = (u64)(cur >> 64);
+        }
+        size_t k = i + 26;
+        while (carry && k < 52) { u128 cur = (u128)r[k] + carry; r[k] = (u64)cur; carry = (u64)(cur >> 64); k++; }
+    }
+}
+extern "C" void gjbin_kara_a52(const u64 *a, const u64 *b, u64 *r, u64 *sc) {
+    (void)sc;
+    std::memset(r, 0, 104 * sizeof(u64));
+    for (size_t i = 0; i < 52; i++) {
+        u64 carry = 0;
+        for (size_t j = 0; j < 52; j++) {
+            u128 cur = (u128)a[i] * b[j] + r[i + j] + carry;
+            r[i + j] = (u64)cur; carry = (u64)(cur >> 64);
+        }
+        size_t k = i + 52;
+        while (carry && k < 104) { u128 cur = (u128)r[k] + carry; r[k] = (u64)cur; carry = (u64)(cur >> 64); k++; }
+    }
+}
+#endif
 extern "C" void gjbin_kara_a26(const u64 *a, const u64 *b, u64 *r, u64 *sc);
 extern "C" void gjbin_kara_a52(const u64 *a, const u64 *b, u64 *r, u64 *sc);
 inline size_t mulKaraNeed(size_t na, size_t nb);
 inline size_t sqrKaraNeed(size_t n);
 inline void karaEqA(const u64 *a, const u64 *b, size_t n, u64 *r, u64 *sc) {
-    if (n == 26) { gjbin_kara_a26(a, b, r, sc); return; }
-    if (n == 52) { gjbin_kara_a52(a, b, r, sc); return; }
-    if (n >= GJBIN_KPAR_MIN && n <= GJBIN_KPAR_MAX) { karaEqParImpl(a, b, n, r, sc); return; }
+    if (gjcpu::hasBmi2() && gjcpu::hasAdx()) {
+        if (n == 26) { gjbin_kara_a26(a, b, r, sc); return; }
+        if (n == 52) { gjbin_kara_a52(a, b, r, sc); return; }
+    }
+    if (!GJBIN_DISABLE_PAR && n >= GJBIN_KPAR_MIN && n <= GJBIN_KPAR_MAX) { karaEqParImpl(a, b, n, r, sc); return; }
     if (n <= GJBIN_KARA_THRESH) { mulRaw(a, n, b, n, r); return; }
     size_t h = n >> 1, t = n - h;
     size_t m = t + 1;
@@ -15120,7 +16081,7 @@ inline int tvCmpMag(const u64 *x, const u64 *y, size_t L) {
     return 0;
 }
 inline void tvAddMag(u64 *o, const u64 *x, const u64 *y, size_t L) {
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (L) gjbin_add_n(o, x, y, L);
 #else
     u64 c = 0;
@@ -15133,7 +16094,7 @@ inline void tvAddMag(u64 *o, const u64 *x, const u64 *y, size_t L) {
 #endif
 }
 inline void tvSubMag(u64 *o, const u64 *x, const u64 *y, size_t L) { // |x|>=|y|
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (L) gjbin_sub_n(o, x, y, L);
 #else
     u64 b = 0;
@@ -15287,13 +16248,14 @@ struct SpinPool {
         int mode;
     } fast;
     struct alignas(64) DoneSlot { std::atomic<unsigned> v; };
-    DoneSlot done[2];
+    DoneSlot done[4];
     ParJob slots[32];
     int slotGen;
-    static const int NW = 2;
-    DWORD_PTR cpuPick[NW];
+    static const int MAXW = 4;
+    int nw;
+    GjCpuMask cpuPick[MAXW];
     int cpuCnt;
-    static int pickCpus(DWORD_PTR *out) {
+    static int pickCpus(GjCpuMask *out) {
 #if defined(_WIN32)
         int cnt = 0;
         DWORD cur = GetCurrentProcessorNumber();
@@ -15306,10 +16268,10 @@ struct SpinPool {
         for (char *p = buf.data(); p < buf.data() + len; ) {
             auto *q = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)p;
             if (q->Relationship == RelationProcessorCore && q->Processor.GroupCount > 0) {
-                DWORD_PTR mask = q->Processor.GroupMask[0].Mask;
-                if (cur < 64 && !(mask & ((DWORD_PTR)1 << cur))) {
-                    for (int b = 0; b < 64; b++) if (mask & ((DWORD_PTR)1 << b)) {
-                        if (cnt < NW) out[cnt++] = ((DWORD_PTR)1 << b);
+                GjCpuMask mask = q->Processor.GroupMask[0].Mask;
+                if (cur < 64 && !(mask & ((GjCpuMask)1 << cur))) {
+                    for (int b = 0; b < 64; b++) if (mask & ((GjCpuMask)1 << b)) {
+                        if (cnt < MAXW) out[cnt++] = ((GjCpuMask)1 << b);
                         break;
                     }
                 }
@@ -15322,18 +16284,22 @@ struct SpinPool {
         (void)out; return 0;
 #endif
     }
-    SpinPool() : busy(false), slotGen(0), cpuCnt(0) {
+    SpinPool() : busy(false), slotGen(0), nw(0), cpuCnt(0) {
         fast.gen.store(0); fast.fn = nullptr; fast.ctx = nullptr; fast.mode = 0;
-        done[0].v.store(0); done[1].v.store(0);
+        for (int i = 0; i < MAXW; i++) done[i].v.store(0);
+        if (GJBIN_DISABLE_PAR) return;
+        unsigned hc = gjHardwareThreads();
+        nw = (hc <= 1) ? 0 : (int)(hc - 1);
+        if (nw > MAXW) nw = MAXW;
         cpuCnt = pickCpus(cpuPick);
-        for (int i = 0; i < NW; i++) {
-            DWORD_PTR cpu = (i < cpuCnt) ? cpuPick[i] : (DWORD_PTR)-1;
+        for (int i = 0; i < nw; i++) {
+            GjCpuMask cpu = (i < cpuCnt) ? cpuPick[i] : (GjCpuMask)-1;
             std::thread([this, cpu, i] { worker(cpu, i); }).detach();
         }
     }
-    void worker(DWORD_PTR cpu, int id) {
+    void worker(GjCpuMask cpu, int id) {
 #if defined(_WIN32)
-        if (cpu != (DWORD_PTR)-1) SetThreadAffinityMask(GetCurrentThread(), cpu);
+        if (cpu != (GjCpuMask)-1) gjPinCurrentThread(cpu);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 #else
         (void)cpu;
@@ -15345,7 +16311,7 @@ struct SpinPool {
                 int pc = 0;
                 do {
                     g = fast.gen.load(std::memory_order_acquire);
-                    if ((++pc & 31) == 0) __builtin_ia32_pause();
+                    if ((++pc & 31) == 0) gjCpuPause();
                 } while (g == seen);
             }
             seen = g;
@@ -15366,20 +16332,24 @@ struct SpinPool {
         }
     }
     void run(int total, void (*fn)(int, void *), void *ctx) {
+        if (nw == 0 || total <= 1) {
+            for (int i = 0; i < total; i++) fn(i, ctx);
+            return;
+        }
         if (busy.exchange(true, std::memory_order_acquire)) {
             for (int i = 0; i < total; i++) fn(i, ctx);
             return;
         }
         int ng = slotGen + 1;
         slotGen = ng;
-        if (total == 3) {
+        if (total == 3 && nw >= 2) {
             fast.fn = fn; fast.ctx = ctx; fast.mode = 1;
             fast.gen.store((unsigned)ng, std::memory_order_release);
             fn(2, ctx);
             int pc = 0;
             while (done[0].v.load(std::memory_order_acquire) != (unsigned)ng ||
                    done[1].v.load(std::memory_order_acquire) != (unsigned)ng) {
-                if ((++pc & 31) == 0) __builtin_ia32_pause();
+                if ((++pc & 31) == 0) gjCpuPause();
             }
         } else {
             ParJob &j = slots[ng & 31];
@@ -15393,7 +16363,7 @@ struct SpinPool {
                 fn(idx, ctx);
                 j.finished.fetch_add(1, std::memory_order_release);
             }
-            while (j.finished.load(std::memory_order_acquire) < total) __builtin_ia32_pause();
+            while (j.finished.load(std::memory_order_acquire) < total) gjCpuPause();
         }
         busy.store(false, std::memory_order_release);
     }
@@ -15441,7 +16411,7 @@ inline void toom3SqrTask(int i, void *vp) {
     sqrKaraA(c->ea[i], c->EL, c->P[i], c->cs[i]);
 }
 inline void toom3MulA(const u64 *a, size_t n, const u64 *b, u64 *r, u64 *sc) {
-    if (n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX) {
+    if (!GJBIN_DISABLE_PAR && n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX) {
         size_t t = (n + 2) / 3;
         size_t EL = t + 2;
         size_t W = 2 * EL + 4;
@@ -15491,7 +16461,7 @@ inline void toom3MulA(const u64 *a, size_t n, const u64 *b, u64 *r, u64 *sc) {
     toomInterp(P, pm1neg, W, t, 2 * n, r, save);
 }
 inline void toom3SqrA(const u64 *a, size_t n, u64 *r, u64 *sc) {
-    if (n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX) {
+    if (!GJBIN_DISABLE_PAR && n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX) {
         size_t t = (n + 2) / 3;
         size_t EL = t + 2;
         size_t W = 2 * EL + 4;
@@ -15578,7 +16548,7 @@ inline void sqrKaraParImpl(const u64 *a, size_t n, u64 *r, u64 *sc) {
 }
 inline void sqrKaraA(const u64 *a, size_t n, u64 *r, u64 *sc) {
     if (n <= GJBIN_SQR_KARA_THRESH) { sqrRaw(a, n, r); return; }
-    if (n >= GJBIN_KPAR_MIN && n <= GJBIN_KPAR_MAX) { sqrKaraParImpl(a, n, r, sc); return; }
+    if (!GJBIN_DISABLE_PAR && n >= GJBIN_KPAR_MIN && n <= GJBIN_KPAR_MAX) { sqrKaraParImpl(a, n, r, sc); return; }
     if (n >= GJBIN_TOOM_THRESH) { toom3SqrA(a, n, r, sc); return; }
     size_t h = n >> 1, t = n - h;
     size_t m = t + 1;
@@ -15607,14 +16577,14 @@ inline size_t mulKaraNeed(size_t na, size_t nb) {
     if (na == nb) {
         if (na >= GJBIN_TOOM_MUL_THRESH) {
             size_t t = (na + 2) / 3, EL = t + 2, W = 2 * EL + 4;
-            if (na >= GJBIN_PAR_MIN && na <= GJBIN_PAR_MAX) {
+            if (!GJBIN_DISABLE_PAR && na >= GJBIN_PAR_MIN && na <= GJBIN_PAR_MAX) {
                 size_t C = mulKaraNeed(EL, EL) + 16;
                 return 13 * W + 12 * EL + 5 * C + 64;
             }
             return 13 * W + 4 * EL + mulKaraNeed(EL, EL) + 64;
         }
         size_t h = na >> 1, t = na - h, m = t + 1;
-        if (na >= GJBIN_KPAR_MIN && na <= GJBIN_KPAR_MAX) {
+        if (!GJBIN_DISABLE_PAR && na >= GJBIN_KPAR_MIN && na <= GJBIN_KPAR_MAX) {
             size_t m2 = na - h + 1;
             return (2 * m2 + 2) + 2 * m2 + 3 * (mulKaraNeed(m2, m2) + 16) + 64;
         }
@@ -15634,13 +16604,13 @@ inline size_t mulKaraNeed(size_t na, size_t nb) {
 }
 inline size_t sqrKaraNeed(size_t n) {
     if (n <= GJBIN_SQR_KARA_THRESH) return 0;
-    if (n >= GJBIN_KPAR_MIN && n <= GJBIN_KPAR_MAX) {
+    if (!GJBIN_DISABLE_PAR && n >= GJBIN_KPAR_MIN && n <= GJBIN_KPAR_MAX) {
         size_t h = n >> 1, t = n - h, m = t + 1;
         return (2 * m + 2) + m + 3 * (sqrKaraNeed(m) + 16) + 64;
     }
     if (n >= GJBIN_TOOM_THRESH) {
         size_t t = (n + 2) / 3, EL = t + 2, W = 2 * EL + 4;
-        if (n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX) {
+        if (!GJBIN_DISABLE_PAR && n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX) {
             size_t C = sqrKaraNeed(EL) + 16;
             return 13 * W + 7 * EL + 5 * C + 64;
         }
@@ -15709,7 +16679,7 @@ inline void mulKara(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r) {
         std::memcpy(r, pr, (na + nb) * sizeof(u64));
         return;
     }
-    if (na >= 256 && nb > na + (na >> 2)) {
+    if (!GJBIN_DISABLE_PAR && na >= 256 && nb > na + (na >> 2)) {
         size_t k = (nb + na - 1) / na;
         if (k >= 2 && k <= 32) { mulKaraChunksPar(a, na, b, nb, r); return; }
     }
@@ -15732,11 +16702,15 @@ inline void sqrKara(const u64 *a, size_t n, u64 *r) {
 
 namespace gjntt {
 
-static const u32 NC_P1 = 998244353u, NC_P2 = 1004535809u, NC_P3 = 469762049u;
-static const u32 NC_G1 = 3u, NC_G2 = 3u, NC_G3 = 3u;
-static const u64 NC_INV12 = 669690699ULL;          // P1^-1 mod P2
-static const u64 NC_INV123 = 354521948ULL;         // (P1*P2)^-1 mod P3
-static const u64 NC_P12 = 1002772198720536577ULL;  // P1*P2
+// Primes chosen so (P-1) is divisible by 3*2^21:
+//   P1 = 61 * 3 * 2^21 + 1, P2 = 73 * 3 * 2^21 + 1, P3 = 101 * 3 * 2^21 + 1.
+// The factor 3 enables the mixed-radix 3*2^k transform used when padding to
+// the next power of two would waste more than 25% of the work.
+static const u32 NC_P1 = 383778817u, NC_P2 = 459276289u, NC_P3 = 635437057u;
+static const u32 NC_G1 = 5u, NC_G2 = 11u, NC_G3 = 11u;
+static const u64 NC_INV12 = 421003271ULL;           // P1^-1 mod P2
+static const u64 NC_INV123 = 276301658ULL;          // (P1*P2)^-1 mod P3
+static const u64 NC_P12 = 176260510868570113ULL;    // P1*P2
 
 inline u32 modPow32(u64 a, u64 e, u32 p) {
     u64 r = 1; a %= p;
@@ -15756,7 +16730,8 @@ struct Mont32 {
     static inline u32 toMont(u32 a) { return mul(a % P, R2); }
 };
 
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
+__attribute__((target("avx2")))
 static inline __m256i gj_ntt_mul4(__m256i a, __m256i b, __m256i Pv, __m256i NPv, __m256i Pm1v) {
     __m256i t = _mm256_mul_epu32(a, b);
     __m256i m = _mm256_mul_epu32(t, NPv);
@@ -15766,6 +16741,7 @@ static inline __m256i gj_ntt_mul4(__m256i a, __m256i b, __m256i Pv, __m256i NPv,
     u = _mm256_sub_epi64(u, _mm256_and_si256(ge, Pv));
     return u;
 }
+__attribute__((target("avx2")))
 static inline __m256i gj_ntt_mul8(__m256i a, __m256i b, __m256i Pv, __m256i NPv,
                                   __m256i Pm1v, __m256i mask32) {
     __m256i ae = _mm256_and_si256(a, mask32);
@@ -15776,15 +16752,99 @@ static inline __m256i gj_ntt_mul8(__m256i a, __m256i b, __m256i Pv, __m256i NPv,
     __m256i uo = gj_ntt_mul4(ao, bo, Pv, NPv, Pm1v);
     return _mm256_or_si256(ue, _mm256_slli_epi64(uo, 32));
 }
+__attribute__((target("avx2")))
 static inline __m256i gj_ntt_add8(__m256i a, __m256i b, __m256i P32) {
     __m256i s = _mm256_add_epi32(a, b);
     __m256i s2 = _mm256_sub_epi32(s, P32);
     return _mm256_min_epu32(s, s2);
 }
+__attribute__((target("avx2")))
 static inline __m256i gj_ntt_sub8(__m256i a, __m256i b, __m256i P32) {
     __m256i d = _mm256_sub_epi32(a, b);
     __m256i d2 = _mm256_add_epi32(d, P32);
     return _mm256_min_epu32(d, d2);
+}
+
+__attribute__((target("avx2"), noinline))
+static size_t gj_ntt_avx2_fwd_block(u32 *lo, u32 *hi, const u32 *w, size_t half, u32 P, u32 NP) {
+    const __m256i P64 = _mm256_set1_epi64x((long long)P);
+    const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
+    const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
+    const __m256i P32 = _mm256_set1_epi32((int)P);
+    const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
+    size_t j = 0;
+    for (; j + 8 <= half; j += 8) {
+        __m256i u = _mm256_loadu_si256((const __m256i *)(lo + j));
+        __m256i v = _mm256_loadu_si256((const __m256i *)(hi + j));
+        __m256i s = gj_ntt_add8(u, v, P32);
+        __m256i d = gj_ntt_sub8(u, v, P32);
+        __m256i wv = _mm256_loadu_si256((const __m256i *)(w + j));
+        __m256i y = gj_ntt_mul8(d, wv, P64, NP64, Pm164, mask32);
+        _mm256_storeu_si256((__m256i *)(lo + j), s);
+        _mm256_storeu_si256((__m256i *)(hi + j), y);
+    }
+    return j;
+}
+
+__attribute__((target("avx2"), noinline))
+static size_t gj_ntt_avx2_inv_block(u32 *lo, u32 *hi, const u32 *w, size_t half, u32 P, u32 NP) {
+    const __m256i P64 = _mm256_set1_epi64x((long long)P);
+    const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
+    const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
+    const __m256i P32 = _mm256_set1_epi32((int)P);
+    const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
+    size_t j = 0;
+    for (; j + 8 <= half; j += 8) {
+        __m256i u = _mm256_loadu_si256((const __m256i *)(lo + j));
+        __m256i h = _mm256_loadu_si256((const __m256i *)(hi + j));
+        __m256i wv = _mm256_loadu_si256((const __m256i *)(w + j));
+        __m256i v = gj_ntt_mul8(h, wv, P64, NP64, Pm164, mask32);
+        __m256i s = gj_ntt_add8(u, v, P32);
+        __m256i d = gj_ntt_sub8(u, v, P32);
+        _mm256_storeu_si256((__m256i *)(lo + j), s);
+        _mm256_storeu_si256((__m256i *)(hi + j), d);
+    }
+    return j;
+}
+
+__attribute__((target("avx2"), noinline))
+static size_t gj_ntt_avx2_scale_block(u32 *a, size_t n, u32 ninv, u32 P, u32 NP) {
+    const __m256i P64 = _mm256_set1_epi64x((long long)P);
+    const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
+    const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
+    const __m256i NI = _mm256_set1_epi32((int)ninv);
+    const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)(a + i));
+        __m256i y = gj_ntt_mul8(x, NI, P64, NP64, Pm164, mask32);
+        _mm256_storeu_si256((__m256i *)(a + i), y);
+    }
+    return i;
+}
+
+__attribute__((target("avx2"), noinline))
+static size_t gj_ntt_avx2_pointwise_block(u32 *fa, const u32 *fb, size_t n, u32 P, u32 NP, bool square) {
+    const __m256i P64 = _mm256_set1_epi64x((long long)P);
+    const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
+    const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
+    const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
+    size_t i = 0;
+    if (square) {
+        for (; i + 8 <= n; i += 8) {
+            __m256i x = _mm256_loadu_si256((const __m256i *)(fa + i));
+            __m256i y = gj_ntt_mul8(x, x, P64, NP64, Pm164, mask32);
+            _mm256_storeu_si256((__m256i *)(fa + i), y);
+        }
+    } else {
+        for (; i + 8 <= n; i += 8) {
+            __m256i x = _mm256_loadu_si256((const __m256i *)(fa + i));
+            __m256i y = _mm256_loadu_si256((const __m256i *)(fb + i));
+            __m256i z = gj_ntt_mul8(x, y, P64, NP64, Pm164, mask32);
+            _mm256_storeu_si256((__m256i *)(fa + i), z);
+        }
+    }
+    return i;
 }
 #endif
 
@@ -15798,7 +16858,7 @@ struct NttTwMont {
 };
 
 template<u32 P, u32 NP, u32 R2>
-inline void ntt(std::vector<u32> &a, bool inv, u32 root) {
+inline void ntt(std::vector<u32> &a, bool inv, u32 root, u32 invLenOverride = 0) {
     size_t n = a.size();
     static thread_local std::vector<NttTwMont<P, NP, R2> > twCache;
     NttTwMont<P, NP, R2> *twp = nullptr;
@@ -15831,13 +16891,6 @@ inline void ntt(std::vector<u32> &a, bool inv, u32 root) {
     }
     NttTwMont<P, NP, R2> &tw = *twp;
 
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-    const __m256i P64 = _mm256_set1_epi64x((long long)P);
-    const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
-    const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
-    const __m256i P32 = _mm256_set1_epi32((int)P);
-    const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
-#endif
     if (!inv) {
         // DIF ������Ȼ������ -> λ�������
         for (size_t len = n; len >= 2; len >>= 1) {
@@ -15846,17 +16899,8 @@ inline void ntt(std::vector<u32> &a, bool inv, u32 root) {
             for (size_t i = 0; i < n; i += len) {
                 u32 *lo = a.data() + i, *hi = lo + half;
                 size_t j = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-                for (; j + 8 <= half; j += 8) {
-                    __m256i u = _mm256_loadu_si256((const __m256i *)(lo + j));
-                    __m256i v = _mm256_loadu_si256((const __m256i *)(hi + j));
-                    __m256i s = gj_ntt_add8(u, v, P32);
-                    __m256i d = gj_ntt_sub8(u, v, P32);
-                    __m256i wv = _mm256_loadu_si256((const __m256i *)(w + j));
-                    __m256i y = gj_ntt_mul8(d, wv, P64, NP64, Pm164, mask32);
-                    _mm256_storeu_si256((__m256i *)(lo + j), s);
-                    _mm256_storeu_si256((__m256i *)(hi + j), y);
-                }
+#if GJ_WIN64_GNU_ASM
+                if (gjcpu::hasAvx2()) j = gj_ntt_avx2_fwd_block(lo, hi, w, half, P, NP);
 #endif
                 for (; j < half; j++) {
                     u32 u = lo[j], v = hi[j];
@@ -15875,17 +16919,8 @@ inline void ntt(std::vector<u32> &a, bool inv, u32 root) {
             for (size_t i = 0; i < n; i += len) {
                 u32 *lo = a.data() + i, *hi = lo + half;
                 size_t j = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-                for (; j + 8 <= half; j += 8) {
-                    __m256i u = _mm256_loadu_si256((const __m256i *)(lo + j));
-                    __m256i h = _mm256_loadu_si256((const __m256i *)(hi + j));
-                    __m256i wv = _mm256_loadu_si256((const __m256i *)(w + j));
-                    __m256i v = gj_ntt_mul8(h, wv, P64, NP64, Pm164, mask32);
-                    __m256i s = gj_ntt_add8(u, v, P32);
-                    __m256i d = gj_ntt_sub8(u, v, P32);
-                    _mm256_storeu_si256((__m256i *)(lo + j), s);
-                    _mm256_storeu_si256((__m256i *)(hi + j), d);
-                }
+#if GJ_WIN64_GNU_ASM
+                if (gjcpu::hasAvx2()) j = gj_ntt_avx2_inv_block(lo, hi, w, half, P, NP);
 #endif
                 for (; j < half; j++) {
                     u32 u = lo[j];
@@ -15896,15 +16931,10 @@ inline void ntt(std::vector<u32> &a, bool inv, u32 root) {
                 }
             }
         }
-        u32 ninv = modPow32((u64)n, P - 2, P);   // ��ͨ��ʽ n^-1, ���� Montgomery ���ת��
+        u32 ninv = invLenOverride ? invLenOverride : modPow32((u64)n, P - 2, P);   // ��ͨ��ʽ n^-1, ���� Montgomery ���ת��
         size_t i = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-        const __m256i NI = _mm256_set1_epi32((int)ninv);
-        for (; i + 8 <= n; i += 8) {
-            __m256i x = _mm256_loadu_si256((const __m256i *)(a.data() + i));
-            __m256i y = gj_ntt_mul8(x, NI, P64, NP64, Pm164, mask32);
-            _mm256_storeu_si256((__m256i *)(a.data() + i), y);
-        }
+#if GJ_WIN64_GNU_ASM
+        if (gjcpu::hasAvx2()) i = gj_ntt_avx2_scale_block(a.data(), n, ninv, P, NP);
 #endif
         for (; i < n; i++) a[i] = Mont32<P, NP, R2>::mul(a[i], ninv);
     }
@@ -15919,16 +16949,8 @@ inline void conv(const std::vector<u32> &A, const std::vector<u32> &B, bool squa
     ntt<P, NP, R2>(fa, false, G);
     if (square) {
         size_t i = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-        const __m256i P64 = _mm256_set1_epi64x((long long)P);
-        const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
-        const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
-        const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
-        for (; i + 8 <= n; i += 8) {
-            __m256i x = _mm256_loadu_si256((const __m256i *)(fa.data() + i));
-            __m256i y = gj_ntt_mul8(x, x, P64, NP64, Pm164, mask32);
-            _mm256_storeu_si256((__m256i *)(fa.data() + i), y);
-        }
+#if GJ_WIN64_GNU_ASM
+        if (gjcpu::hasAvx2()) i = gj_ntt_avx2_pointwise_block(fa.data(), fa.data(), n, P, NP, true);
 #endif
         for (; i < n; i++) fa[i] = Mont32<P, NP, R2>::mul(fa[i], fa[i]);
     } else {
@@ -15936,17 +16958,8 @@ inline void conv(const std::vector<u32> &A, const std::vector<u32> &B, bool squa
         for (size_t i = 0; i < B.size(); i++) fb[i] = Mont32<P, NP, R2>::toMont(B[i]);
         ntt<P, NP, R2>(fb, false, G);
         size_t i = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-        const __m256i P64 = _mm256_set1_epi64x((long long)P);
-        const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
-        const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
-        const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
-        for (; i + 8 <= n; i += 8) {
-            __m256i x = _mm256_loadu_si256((const __m256i *)(fa.data() + i));
-            __m256i y = _mm256_loadu_si256((const __m256i *)(fb.data() + i));
-            __m256i z = gj_ntt_mul8(x, y, P64, NP64, Pm164, mask32);
-            _mm256_storeu_si256((__m256i *)(fa.data() + i), z);
-        }
+#if GJ_WIN64_GNU_ASM
+        if (gjcpu::hasAvx2()) i = gj_ntt_avx2_pointwise_block(fa.data(), fb.data(), n, P, NP, false);
 #endif
         for (; i < n; i++) fa[i] = Mont32<P, NP, R2>::mul(fa[i], fb[i]);
     }
@@ -15954,16 +16967,259 @@ inline void conv(const std::vector<u32> &A, const std::vector<u32> &B, bool squa
     out.swap(fa);
 }
 
+template<u32 P>
+inline u32 nttAddMod(u32 a, u32 b) { u32 s = a + b; if (s >= P) s -= P; return s; }
+template<u32 P>
+inline u32 nttSubMod(u32 a, u32 b) { return a >= b ? (a - b) : (a + P - b); }
+template<u32 P>
+inline u32 nttDiv2Mod(u32 a) { return (a & 1u) ? ((a + P) >> 1) : (a >> 1); }
+
+template<u32 P, u32 NP, u32 R2, u32 G>
+struct NttMixTw {
+    size_t m, n;
+    std::vector<u32> w1, w2, wi1, wi2;   // W_N^{k,2k,-k,-2k} in Montgomery form, bit-reversed positions
+    u32 hM, threeInvDiffM;               // radix-3 constants: (rho-rho^2)/2 and 3/(rho-rho^2)
+};
+
+template<u32 P, u32 NP, u32 R2, u32 G>
+inline NttMixTw<P, NP, R2, G> &getNttMixTw(size_t m) {
+    static thread_local std::vector<NttMixTw<P, NP, R2, G> > cache;
+    for (size_t i = 0; i < cache.size(); i++)
+        if (cache[i].m == m) return cache[i];
+    if (cache.size() >= 8) cache.erase(cache.begin());
+    cache.push_back(NttMixTw<P, NP, R2, G>());
+    NttMixTw<P, NP, R2, G> &tw = cache.back();
+    tw.m = m; tw.n = 3 * m;
+    tw.w1.assign(m, 0); tw.w2.assign(m, 0);
+    tw.wi1.assign(m, 0); tw.wi2.assign(m, 0);
+    u32 wn = modPow32(G, (P - 1) / (3 * m), P);
+    u32 wni = modPow32(wn, P - 2, P);
+    u32 wm = Mont32<P, NP, R2>::toMont(wn);
+    u32 wmi = Mont32<P, NP, R2>::toMont(wni);
+    u32 one = Mont32<P, NP, R2>::toMont(1);
+    tw.w1[0] = one; tw.wi1[0] = one;
+    for (size_t k = 1; k < m; k++) {
+        tw.w1[k] = Mont32<P, NP, R2>::mul(tw.w1[k - 1], wm);
+        tw.wi1[k] = Mont32<P, NP, R2>::mul(tw.wi1[k - 1], wmi);
+    }
+    for (size_t k = 0; k < m; k++) {
+        tw.w2[k] = Mont32<P, NP, R2>::mul(tw.w1[k], tw.w1[k]);
+        tw.wi2[k] = Mont32<P, NP, R2>::mul(tw.wi1[k], tw.wi1[k]);
+    }
+    for (size_t i = 1, j = 0; i < m; i++) {
+        size_t bit = m >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(tw.w1[i], tw.w1[j]); std::swap(tw.w2[i], tw.w2[j]);
+            std::swap(tw.wi1[i], tw.wi1[j]); std::swap(tw.wi2[i], tw.wi2[j]);
+        }
+    }
+    u32 rho = modPow32(G, (P - 1) / 3, P);
+    u32 rho2 = (u32)((u64)rho * rho % P);
+    u32 diff = (rho >= rho2) ? (rho - rho2) : (rho + P - rho2);
+    u32 invDiff = modPow32(diff, P - 2, P);
+    u32 inv2 = (P + 1) >> 1;
+    u32 h = (u32)((u64)diff * inv2 % P);
+    u32 threeInvDiff = (u32)((u64)3 * invDiff % P);
+    tw.hM = Mont32<P, NP, R2>::toMont(h);
+    tw.threeInvDiffM = Mont32<P, NP, R2>::toMont(threeInvDiff);
+    return tw;
+}
+
+#if GJ_WIN64_GNU_ASM
+__attribute__((target("avx2")))
+static inline __m256i gj_ntt_div2_8(__m256i a, __m256i P32, __m256i one32, __m256i halfConst) {
+    __m256i odd = _mm256_cmpeq_epi32(_mm256_and_si256(a, one32), one32);
+    __m256i inc = _mm256_and_si256(odd, halfConst);
+    return _mm256_add_epi32(_mm256_srli_epi32(a, 1), inc);
+}
+
+__attribute__((target("avx2"), noinline))
+static size_t gj_ntt_avx2_mix_fwd_block(u32 *a0, u32 *a1, u32 *a2,
+                                         const u32 *w1, const u32 *w2,
+                                         size_t m, u32 P, u32 NP, u32 hM) {
+    const __m256i P64 = _mm256_set1_epi64x((long long)P);
+    const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
+    const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
+    const __m256i P32 = _mm256_set1_epi32((int)P);
+    const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
+    const __m256i one32 = _mm256_set1_epi32(1);
+    const __m256i halfConst = _mm256_set1_epi32((int)((P + 1) >> 1));
+    const __m256i hV = _mm256_set1_epi32((int)hM);
+    size_t j = 0;
+    for (; j + 8 <= m; j += 8) {
+        __m256i x0 = _mm256_loadu_si256((const __m256i *)(a0 + j));
+        __m256i x1 = _mm256_loadu_si256((const __m256i *)(a1 + j));
+        __m256i x2 = _mm256_loadu_si256((const __m256i *)(a2 + j));
+        __m256i wv1 = _mm256_loadu_si256((const __m256i *)(w1 + j));
+        __m256i wv2 = _mm256_loadu_si256((const __m256i *)(w2 + j));
+        __m256i z1 = gj_ntt_mul8(x1, wv1, P64, NP64, Pm164, mask32);
+        __m256i z2 = gj_ntt_mul8(x2, wv2, P64, NP64, Pm164, mask32);
+        __m256i s = gj_ntt_add8(z1, z2, P32);
+        __m256i d = gj_ntt_sub8(z1, z2, P32);
+        __m256i b = gj_ntt_mul8(d, hV, P64, NP64, Pm164, mask32);
+        __m256i hs = gj_ntt_div2_8(s, P32, one32, halfConst);
+        __m256i base = gj_ntt_sub8(x0, hs, P32);
+        _mm256_storeu_si256((__m256i *)(a0 + j), gj_ntt_add8(x0, s, P32));
+        _mm256_storeu_si256((__m256i *)(a1 + j), gj_ntt_add8(base, b, P32));
+        _mm256_storeu_si256((__m256i *)(a2 + j), gj_ntt_sub8(base, b, P32));
+    }
+    return j;
+}
+
+__attribute__((target("avx2"), noinline))
+static size_t gj_ntt_avx2_mix_inv_block(u32 *a0, u32 *a1, u32 *a2,
+                                         const u32 *wi1, const u32 *wi2,
+                                         size_t m, u32 P, u32 NP, u32 threeInvDiffM) {
+    const __m256i P64 = _mm256_set1_epi64x((long long)P);
+    const __m256i NP64 = _mm256_set1_epi64x((long long)NP);
+    const __m256i Pm164 = _mm256_set1_epi64x((long long)(P - 1));
+    const __m256i P32 = _mm256_set1_epi32((int)P);
+    const __m256i mask32 = _mm256_set1_epi64x(0xffffffffLL);
+    const __m256i one32 = _mm256_set1_epi32(1);
+    const __m256i halfConst = _mm256_set1_epi32((int)((P + 1) >> 1));
+    const __m256i cV = _mm256_set1_epi32((int)threeInvDiffM);
+    size_t j = 0;
+    for (; j + 8 <= m; j += 8) {
+        __m256i y0 = _mm256_loadu_si256((const __m256i *)(a0 + j));
+        __m256i y1 = _mm256_loadu_si256((const __m256i *)(a1 + j));
+        __m256i y2 = _mm256_loadu_si256((const __m256i *)(a2 + j));
+        __m256i x0_3 = gj_ntt_add8(y0, gj_ntt_add8(y1, y2, P32), P32);
+        __m256i twoY0 = gj_ntt_add8(y0, y0, P32);
+        __m256i sumz3 = gj_ntt_sub8(gj_ntt_sub8(twoY0, y1, P32), y2, P32);
+        __m256i diffz3 = gj_ntt_mul8(gj_ntt_sub8(y1, y2, P32), cV, P64, NP64, Pm164, mask32);
+        __m256i z1_3 = gj_ntt_div2_8(gj_ntt_add8(sumz3, diffz3, P32), P32, one32, halfConst);
+        __m256i z2_3 = gj_ntt_div2_8(gj_ntt_sub8(sumz3, diffz3, P32), P32, one32, halfConst);
+        __m256i wi1v = _mm256_loadu_si256((const __m256i *)(wi1 + j));
+        __m256i wi2v = _mm256_loadu_si256((const __m256i *)(wi2 + j));
+        _mm256_storeu_si256((__m256i *)(a0 + j), x0_3);
+        _mm256_storeu_si256((__m256i *)(a1 + j), gj_ntt_mul8(z1_3, wi1v, P64, NP64, Pm164, mask32));
+        _mm256_storeu_si256((__m256i *)(a2 + j), gj_ntt_mul8(z2_3, wi2v, P64, NP64, Pm164, mask32));
+    }
+    return j;
+}
+#endif
+
+template<u32 P, u32 NP, u32 R2, u32 G>
+inline void nttMixFwd(std::vector<u32> &a0, std::vector<u32> &a1, std::vector<u32> &a2,
+                      const NttMixTw<P, NP, R2, G> &tw) {
+    size_t i = 0;
+#if GJ_WIN64_GNU_ASM
+    if (gjcpu::hasAvx2())
+        i = gj_ntt_avx2_mix_fwd_block(a0.data(), a1.data(), a2.data(),
+                                      tw.w1.data(), tw.w2.data(), tw.m, P, NP, tw.hM);
+#endif
+    for (; i < tw.m; i++) {
+        u32 x0 = a0[i];
+        u32 z1 = Mont32<P, NP, R2>::mul(a1[i], tw.w1[i]);
+        u32 z2 = Mont32<P, NP, R2>::mul(a2[i], tw.w2[i]);
+        u32 s = nttAddMod<P>(z1, z2);
+        u32 d = nttSubMod<P>(z1, z2);
+        u32 b = Mont32<P, NP, R2>::mul(d, tw.hM);
+        u32 base = nttSubMod<P>(x0, nttDiv2Mod<P>(s));
+        a0[i] = nttAddMod<P>(x0, s);
+        a1[i] = nttAddMod<P>(base, b);
+        a2[i] = nttSubMod<P>(base, b);
+    }
+}
+
+template<u32 P, u32 NP, u32 R2, u32 G>
+inline void nttMixInv(std::vector<u32> &y0v, std::vector<u32> &y1v, std::vector<u32> &y2v,
+                      const NttMixTw<P, NP, R2, G> &tw) {
+    size_t i = 0;
+#if GJ_WIN64_GNU_ASM
+    if (gjcpu::hasAvx2())
+        i = gj_ntt_avx2_mix_inv_block(y0v.data(), y1v.data(), y2v.data(),
+                                      tw.wi1.data(), tw.wi2.data(), tw.m, P, NP, tw.threeInvDiffM);
+#endif
+    for (; i < tw.m; i++) {
+        u32 y0 = y0v[i], y1 = y1v[i], y2 = y2v[i];
+        u32 x0_3 = nttAddMod<P>(y0, nttAddMod<P>(y1, y2));
+        u32 twoY0 = nttAddMod<P>(y0, y0);
+        u32 sumz3 = nttSubMod<P>(nttSubMod<P>(twoY0, y1), y2);
+        u32 diffz3 = Mont32<P, NP, R2>::mul(nttSubMod<P>(y1, y2), tw.threeInvDiffM);
+        u32 z1_3 = nttDiv2Mod<P>(nttAddMod<P>(sumz3, diffz3));
+        u32 z2_3 = nttDiv2Mod<P>(nttSubMod<P>(sumz3, diffz3));
+        u32 x1_3 = Mont32<P, NP, R2>::mul(z1_3, tw.wi1[i]);
+        u32 x2_3 = Mont32<P, NP, R2>::mul(z2_3, tw.wi2[i]);
+        y0v[i] = x0_3; y1v[i] = x1_3; y2v[i] = x2_3;
+    }
+}
+
+// Cyclic convolution of length N = 3*m (m power of two) by decimating the
+// inputs into three length-m NTTs plus one radix-3 combine pass.
+template<u32 P, u32 G, u32 NP, u32 R2>
+inline void convMixed3(const std::vector<u32> &A, const std::vector<u32> &B, bool square,
+                       size_t m, std::vector<u32> &out) {
+    static thread_local std::vector<u32> a0, a1, a2, b0, b1, b2;
+    a0.assign(m, 0); a1.assign(m, 0); a2.assign(m, 0);
+    size_t n = 3 * m;
+    size_t lima = A.size() < n ? A.size() : n;
+    for (size_t i = 0; i < lima; i++) {
+        u32 v = Mont32<P, NP, R2>::toMont(A[i]);
+        size_t j = i / 3, r = i % 3;
+        if (r == 0) a0[j] = v; else if (r == 1) a1[j] = v; else a2[j] = v;
+    }
+    ntt<P, NP, R2>(a0, false, G);
+    ntt<P, NP, R2>(a1, false, G);
+    ntt<P, NP, R2>(a2, false, G);
+    NttMixTw<P, NP, R2, G> &tw = getNttMixTw<P, NP, R2, G>(m);
+    nttMixFwd<P, NP, R2, G>(a0, a1, a2, tw);
+    if (!square) {
+        b0.assign(m, 0); b1.assign(m, 0); b2.assign(m, 0);
+        size_t limb = B.size() < n ? B.size() : n;
+        for (size_t i = 0; i < limb; i++) {
+            u32 v = Mont32<P, NP, R2>::toMont(B[i]);
+            size_t j = i / 3, r = i % 3;
+            if (r == 0) b0[j] = v; else if (r == 1) b1[j] = v; else b2[j] = v;
+        }
+        ntt<P, NP, R2>(b0, false, G);
+        ntt<P, NP, R2>(b1, false, G);
+        ntt<P, NP, R2>(b2, false, G);
+        nttMixFwd<P, NP, R2, G>(b0, b1, b2, tw);
+        for (size_t i = 0; i < m; i++) {
+            a0[i] = Mont32<P, NP, R2>::mul(a0[i], b0[i]);
+            a1[i] = Mont32<P, NP, R2>::mul(a1[i], b1[i]);
+            a2[i] = Mont32<P, NP, R2>::mul(a2[i], b2[i]);
+        }
+    } else {
+        for (size_t i = 0; i < m; i++) {
+            a0[i] = Mont32<P, NP, R2>::mul(a0[i], a0[i]);
+            a1[i] = Mont32<P, NP, R2>::mul(a1[i], a1[i]);
+            a2[i] = Mont32<P, NP, R2>::mul(a2[i], a2[i]);
+        }
+    }
+    nttMixInv<P, NP, R2, G>(a0, a1, a2, tw);
+    u32 invN = modPow32((u64)3 * m, P - 2, P);   // inverse of 3*m: absorbs the /3 from radix-3 inverse as well
+    ntt<P, NP, R2>(a0, true, G, invN);
+    ntt<P, NP, R2>(a1, true, G, invN);
+    ntt<P, NP, R2>(a2, true, G, invN);
+    out.resize(n);
+    for (size_t j = 0; j < m; j++) {
+        out[3 * j] = a0[j];
+        out[3 * j + 1] = a1[j];
+        out[3 * j + 2] = a2[j];
+    }
+}
+
 struct NttConvCtx {
     const std::vector<u32> *A; const std::vector<u32> *B;
     bool square; size_t n;
+    bool mixed; size_t m;
     std::vector<u32> *C[3];
 };
 inline void nttConvTask(int i, void *vp) {
     NttConvCtx *c = (NttConvCtx *)vp;
-    if (i == 0) conv<NC_P1, NC_G1, 998244351u, 932051910u>(*c->A, *c->B, c->square, c->n, *c->C[0]);
-    else if (i == 1) conv<NC_P2, NC_G2, 1004535807u, 542374313u>(*c->A, *c->B, c->square, c->n, *c->C[1]);
-    else conv<NC_P3, NC_G3, 469762047u, 460175152u>(*c->A, *c->B, c->square, c->n, *c->C[2]);
+    if (c->mixed) {
+        if (i == 0) convMixed3<NC_P1, NC_G1, 383778815u, 124373845u>(*c->A, *c->B, c->square, c->m, *c->C[0]);
+        else if (i == 1) convMixed3<NC_P2, NC_G2, 459276287u, 60664279u>(*c->A, *c->B, c->square, c->m, *c->C[1]);
+        else convMixed3<NC_P3, NC_G3, 635437055u, 380449720u>(*c->A, *c->B, c->square, c->m, *c->C[2]);
+        return;
+    }
+    if (i == 0) conv<NC_P1, NC_G1, 383778815u, 124373845u>(*c->A, *c->B, c->square, c->n, *c->C[0]);
+    else if (i == 1) conv<NC_P2, NC_G2, 459276287u, 60664279u>(*c->A, *c->B, c->square, c->n, *c->C[1]);
+    else conv<NC_P3, NC_G3, 635437055u, 380449720u>(*c->A, *c->B, c->square, c->n, *c->C[2]);
 }
 
 struct NttCrtCtx {
@@ -15996,6 +17252,10 @@ inline void nttMulRaw(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r, 
     size_t wb = square ? wa : 2 * nb;
     size_t need = wa + wb - 1;
     size_t n = 1; while (n < need) n <<= 1;
+    size_t m = 1;
+    size_t mneed = (need + 2) / 3;
+    while (m < mneed) m <<= 1;
+    bool mixed = (3 * m < n);   // avoid >25% padding waste with a 3*2^k transform
     static thread_local std::vector<u32> A, B, C1, C2, C3;
     static thread_local std::vector<u128> X;
     A.resize(wa);
@@ -16006,8 +17266,9 @@ inline void nttMulRaw(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r, 
     }
     NttConvCtx ctx;
     ctx.A = &A; ctx.B = &B; ctx.square = square; ctx.n = n;
+    ctx.mixed = mixed; ctx.m = m;
     ctx.C[0] = &C1; ctx.C[1] = &C2; ctx.C[2] = &C3;
-    bool usePar = (na + nb >= (size_t)GJBIN_PAR_MIN);
+    bool usePar = !GJBIN_DISABLE_PAR && (na + nb >= (size_t)GJBIN_PAR_MIN);
     if (usePar) gjmul::spinPool().run(3, nttConvTask, &ctx);
     else { nttConvTask(0, &ctx); nttConvTask(1, &ctx); nttConvTask(2, &ctx); }
     X.resize(need);
@@ -16047,7 +17308,7 @@ inline void nttMulRaw(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r, 
 }
 
 // �������ģ��(�궨�ڱ��� i5-12600KF, AVX2 Montgomery + ���������� NTT):
-//   ���α任 T(n) ~ 2.8e-4 * n * log2(n) us
+//   ���α任 T(n) ~ 7.4e-4 * n * log2(n) us
 //   �����������˷� NTT ~ 3.9*T + 0.004*need��ƽ�� ~ 2.2*T + 0.004*need
 //   Toom/Karatsuba     ~ 1.05e-3 * hi * lo^0.585 us (ƽ���ٳ� 0.9)
 inline bool nttWins(size_t na, size_t nb, bool square) {
@@ -16057,7 +17318,11 @@ inline bool nttWins(size_t na, size_t nb, bool square) {
     if (need > ((size_t)1 << 21)) return false;
     size_t n = 1; unsigned lg = 0;
     while (n < need) { n <<= 1; lg++; }
-    double tt = 2.8e-4 * (double)n * (double)lg;
+    // 2026-12-21 threshold calibration on i5-12600KF (MinGW GCC 16.2.0, default MT):
+    // measured NTT at n=2048/4096/6144/8192 limbs was ~2.6x the old estimate and
+    // slower than Karatsuba until the crossover near 8192 limbs. Scale T(n) so the
+    // NTT path is only chosen where it beats the production Karatsuba path.
+    double tt = 7.4e-4 * (double)n * (double)lg;
     double nc = (square ? 2.2 : 3.9) * tt + 0.004 * (double)need;
     double kc = 1.05e-3 * (double)hi * std::pow((double)lo, 0.585) * (square ? 0.9 : 1.0);
     return nc < kc;
@@ -16174,6 +17439,19 @@ inline BigInt mul(const BigInt &a, const BigInt &b) {
 struct GjMod4Cps { u64 D, s, inv, C1, C2, C3, C4, C5, C6, C7, C8, C9, d; };
 extern "C" u64 gjbin_mod_1s_4p(const u64 *ap, size_t n, const GjMod4Cps *c);
 extern "C" u64 gjbin_mod_1s_8p(const u64 *ap, size_t n, const GjMod4Cps *c);
+#if !GJ_WIN64_GNU_ASM
+extern "C" u64 gjbin_mod_1s_4p(const u64 *ap, size_t n, const GjMod4Cps *c) {
+    u64 d = c->D >> c->s;
+    if (!d) return 0;
+    u128 r = 0;
+    for (size_t i = n; i-- > 0;) r = ((r << 64) | (u128)ap[i]) % d;
+    return (u64)r;
+}
+extern "C" u64 gjbin_mod_1s_8p(const u64 *ap, size_t n, const GjMod4Cps *c) {
+    return gjbin_mod_1s_4p(ap, n, c);
+}
+#endif
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
@@ -16309,7 +17587,9 @@ __asm__(
 "pop rbx\n"
 "ret\n"
 ".att_syntax prefix\n");
+#endif
 
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
@@ -16441,6 +17721,7 @@ __asm__(
 "pop rbx\n"
 "ret\n"
 ".att_syntax prefix\n");
+#endif
 
 inline GjMod4Cps gjbin_mod4_makeCps(u64 d) {
     GjMod4Cps c;
@@ -16539,16 +17820,39 @@ inline void gjbin_mont_div_odd_vec(const u64 *a, size_t n, u64 d, u64 inv, u64 r
     }
 }
 
+// Single-limb division by odd m>1: one top-down pass with preinverse
+// (v = floor(B^2/(m<<s)) - B), quotient n limbs, remainder rem.
+inline void gjbin_divrem1_odd(u64 *q, const u64 *a, size_t n, u64 m, u64 &rem) {
+    if (n == 0) { rem = 0; return; }
+    unsigned s = (unsigned)__builtin_clzll(m);
+    u64 d = m << s;
+    u64 dummy = 0;
+    u64 vlo = div128by64((u64)(0 - d), 0, d, dummy);
+    u64 r = s ? (a[n - 1] >> (64 - s)) : 0;
+    for (size_t i = n; i-- > 0;) {
+        u64 n0 = s ? ((a[i] << s) | (i ? (a[i - 1] >> (64 - s)) : 0)) : a[i];
+        u128 p1 = (u128)r * vlo;
+        u64 h2 = (u64)(((u128)n0 * vlo) >> 64);
+        u128 T = p1 + n0 + h2;
+        u64 qhat = r + (u64)(T >> 64);
+        u128 N = ((u128)r << 64) | n0;
+        u128 p = (u128)qhat * d;
+        u128 rr = N - p;
+        if (rr >= (u128)d) { qhat++; rr -= d; }
+        q[i] = qhat;
+        r = (u64)rr;
+    }
+    rem = r >> s;
+}
+
 inline void divmodSmall(const BigInt &a, u64 m, BigInt &q, u64 &rem) {
     if (m == 0) throw std::runtime_error("GJBIN: division by zero");
     size_t n = a.d.size();
     if (n == 0) { q.d.clear(); q.neg = false; rem = 0; return; }
     if (m == 1) { q = a; q.neg = false; rem = 0; return; }
     if (m & 1ULL) {
-        rem = gjbin_mod_vec_small(a.d.data(), n, m);
         q.d.assign(n, 0);
-        u64 inv = gjbin_inv64_odd(m);
-        gjbin_mont_div_odd_vec(a.d.data(), n, m, inv, rem, q.d.data());
+        gjbin_divrem1_odd(q.d.data(), a.d.data(), n, m, rem);
         q.neg = false; q.norm();
         return;
     }
@@ -16576,10 +17880,9 @@ inline void divmodSmall(const BigInt &a, u64 m, BigInt &q, u64 &rem) {
     size_t nn = n;
     while (nn > 0 && tmp[nn - 1] == 0) --nn;
     if (nn == 0) { q.d.clear(); q.neg = false; rem = low; return; }
-    u64 r = gjbin_mod_vec_small(tmp.data(), nn, mo);
+    u64 r = 0;
     q.d.assign(nn, 0);
-    u64 inv = gjbin_inv64_odd(mo);
-    gjbin_mont_div_odd_vec(tmp.data(), nn, mo, inv, r, q.d.data());
+    gjbin_divrem1_odd(q.d.data(), tmp.data(), nn, mo, r);
     q.neg = false; q.norm();
     rem = (r << t) | low;
 }
@@ -16742,7 +18045,7 @@ inline GjVec vAddG(const GjVec &a, const GjVec &b) {
     size_t n = px->size(), m = py->size();
     GjVec r(n + 1, 0);
     u64 c = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (m) c = gjbin_add_n(r.data(), px->data(), py->data(), m);
     if (n > m) std::memcpy(r.data() + m, px->data() + m, (n - m) * sizeof(u64));
 #else
@@ -16761,7 +18064,7 @@ inline GjVec vSubG(const GjVec &a, const GjVec &b) {
     size_t n = a.size(), m = b.size();
     GjVec r(n, 0);
     u64 borrow = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (m) borrow = gjbin_sub_n(r.data(), a.data(), b.data(), m);
     if (n > m) std::memcpy(r.data() + m, a.data() + m, (n - m) * sizeof(u64));
 #else
@@ -16881,7 +18184,7 @@ inline void knuthRawG(const GjVec &a, const GjVec &b,
             qhat--; rhat += vTop;
         }
         u64 qh = (u64)qhat;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
         u64 borrow = gjbin_submul1u(un.data() + j, vn.data(), n, qh);
         if (borrow) {
             qh--;
@@ -17031,7 +18334,7 @@ inline BzV bzAdd(BzV a, BzV b, BzA &ar) {
     size_t n = a.n, m = b.n;
     u64 *p = ar.alloc(n + 1);
     u64 c = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (m) c = gjbin_add_n(p, a.p, b.p, m);
     if (n > m) std::memcpy(p + m, a.p + m, (n - m) * sizeof(u64));
 #else
@@ -17051,7 +18354,7 @@ inline BzV bzSub(BzV a, BzV b, BzA &ar) { // Ҫ�� a >= b
     size_t n = a.n, m = b.n;
     u64 *p = ar.alloc(n);
     u64 br = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (m) br = gjbin_sub_n(p, a.p, b.p, m);
     if (n > m) std::memcpy(p + m, a.p + m, (n - m) * sizeof(u64));
 #else
@@ -17209,7 +18512,7 @@ inline void bzKnuth(BzV A, BzV B, BzV &Q, BzV &R, BzA &ar) {
             qhat--; rhat += vTop;
         }
         u64 qh = (u64)qhat;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
         u64 borrow = gjbin_submul1u(un + j, vn, n, qh);
         if (borrow) {
             qh--;
@@ -17879,7 +19182,7 @@ public:
                 for (int sp = 0; sp < 20000; sp++) {
                     if (stop.load(std::memory_order_relaxed) ||
                         gen.load(std::memory_order_acquire) != seen) break;
-                    YieldProcessor();
+                    gjCpuPause();
                 }
             }
         }
@@ -17897,7 +19200,7 @@ public:
             f(0);
             for (int sp = 0; sp < 200000; sp++) {
                 if (done.load(std::memory_order_acquire)) { job = nullptr; return; }
-                YieldProcessor();
+                gjCpuPause();
             }
             {
                 std::unique_lock<std::mutex> lk(waitMu);
@@ -17916,7 +19219,7 @@ public:
             uint64_t targetMask = decPickWorkerMask();
             if (targetMask) {
                 uint64_t bit = targetMask & (~targetMask + 1);
-                SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)bit);
+                gjPinCurrentThread((GjCpuMask)bit);
             }
 #endif
 #endif
@@ -18096,13 +19399,14 @@ inline BigInt gcd(const BigInt &a, const BigInt &b) {
 //   ����� 128 λ������һ��ŷ����ò��������ۻ��� 2x2 С����i64 �ڣ���
 //   ��һ���԰Ѿ������õ������ϡ�1024 λ�����£��ɰٴδ���������ѹ�ɶ�ʮ���ξ���˷���
 // ---------------------------------------------------------------------------
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
 // u64 gjbin_lin_sub(u64* r, const u64* a, const u64* b, size_t n, u64 ca, u64 cb)
 // r[0..n) = low_n(a*ca - b*cb); returns signed top (a*ca-b*cb) >> (64*n) mod 2^64
-".weak gjbin_lin_sub\n"
-"gjbin_lin_sub:\n"
+".weak gjasm_lin_sub\n"
+"gjasm_lin_sub:\n"
 "mov r10, qword ptr [rsp+40]\n"
 "mov r11, qword ptr [rsp+48]\n"
 "push rbx\n"
@@ -18156,16 +19460,18 @@ __asm__(
 "ret\n"
 ".att_syntax prefix\n"
 );
+#endif
 
 extern "C" u64 gjbin_lin_sub(u64 *r, const u64 *a, const u64 *b, size_t n, u64 ca, u64 cb);
 
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
 // void gjbin_lin_add(u64* r, const u64* a, const u64* b, size_t n, u64 ca, u64 cb)
 // r[0..n+2) = a*ca + b*cb (exact n-limb products sum)
-".weak gjbin_lin_add\n"
-"gjbin_lin_add:\n"
+".weak gjasm_lin_add\n"
+"gjasm_lin_add:\n"
 "mov r10, qword ptr [rsp+40]\n"
 "mov r11, qword ptr [rsp+48]\n"
 "push rbx\n"
@@ -18216,6 +19522,7 @@ __asm__(
 "ret\n"
 ".att_syntax prefix\n"
 );
+#endif
 
 extern "C" void gjbin_lin_add(u64 *r, const u64 *a, const u64 *b, size_t n, u64 ca, u64 cb);
 
@@ -18254,7 +19561,7 @@ inline BigInt toBig(const SNum &s) {
 inline void magMul(GjVec &out, const GjVec &in, u64 c) {
     if (c == 0 || in.empty()) { out.clear(); return; }
     out.resize(in.size() + 1);
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     u64 carry = gjbin_mul_1(out.data(), in.data(), in.size(), c);
 #else
     u64 carry = 0;
@@ -18272,7 +19579,7 @@ inline void magAdd(GjVec &out, const GjVec &in) {
     if (out.size() < in.size()) out.resize(in.size(), 0);
     size_t n = in.size();
     u64 carry = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (n) carry = gjbin_add_n(out.data(), out.data(), in.data(), n);
 #else
     for (size_t i = 0; i < n; i++) {
@@ -18294,7 +19601,7 @@ inline bool magSub(GjVec &out, const GjVec &in) {
     size_t n = in.size();
     if (n > out.size()) { trimV(out); return true; }
     u64 borrow = 0;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (n) borrow = gjbin_sub_n(out.data(), out.data(), in.data(), n);
 #else
     for (size_t i = 0; i < n; i++) {
@@ -18386,7 +19693,7 @@ inline void combineFast(SNum &out, const SNum &x, i64 c1, const SNum &y, i64 c2)
     bool s1 = (c1 < 0) ^ x.neg;
     bool s2 = (c2 < 0) ^ y.neg;
     size_t np = x.a.size(), nq = y.a.size();
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     if (s1 == s2) {
         out.a.resize(np + 1);
         u64 carry = gjbin_mul_1(out.a.data(), x.a.data(), np, a1);
@@ -18607,7 +19914,7 @@ inline void magMul128(GjVec &out, const GjVec &in, u128 m) {
     u64 m0 = (u64)m, m1 = (u64)(m >> 64);
     size_t n = in.size();
     out.assign(n + (m1 ? 2 : 1), 0);
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
     u64 carry = 0;
     if (m0) carry = gjbin_mul_1(out.data(), in.data(), n, m0);
     out[n] = carry;
@@ -18915,12 +20222,13 @@ inline void fUToFB(FB<CAP> &o, const FU<CAP> &v) {
 }
 
 extern "C" int gjbin_lehmer2_eq(u64 *ox, u64 *oy, const u64 *x, const u64 *y, size_t n, u64 a00, u64 a01, u64 a10, u64 a11);
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
-".weak gjbin_lehmer2_eq\n"
+".weak gjasm_lehmer2_eq\n"
 ".p2align 5\n"
-"gjbin_lehmer2_eq:\n"
+"gjasm_lehmer2_eq:\n"
 "push rbx\n""push rbp\n""push rdi\n""push rsi\n""push r12\n""push r13\n""push r14\n""push r15\n"
 "mov rdi, rcx\n""mov rsi, rdx\n"
 "mov r10, qword ptr [rsp+112]\n""mov r11, qword ptr [rsp+120]\n""mov r12, qword ptr [rsp+128]\n"
@@ -18939,14 +20247,16 @@ __asm__(
 ".Lgjbin_l2_done:\n"
 "pop r15\n""pop r14\n""pop r13\n""pop r12\n""pop rsi\n""pop rdi\n""pop rbp\n""pop rbx\n""ret\n"
 ".att_syntax prefix\n");
+#endif
 
 extern "C" int gjbin_lehmer2_add_eq(u64 *ox, u64 *oy, const u64 *x, const u64 *y, size_t n, u64 a00, u64 a01, u64 a10, u64 a11);
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
-".weak gjbin_lehmer2_add_eq\n"
+".weak gjasm_lehmer2_add_eq\n"
 ".p2align 5\n"
-"gjbin_lehmer2_add_eq:\n"
+"gjasm_lehmer2_add_eq:\n"
 "push rbx\n""push rbp\n""push rdi\n""push rsi\n""push r12\n""push r13\n""push r14\n""push r15\n"
 "mov rdi, rcx\n""mov rsi, rdx\n"
 "mov r10, qword ptr [rsp+112]\n""mov r11, qword ptr [rsp+120]\n""mov r12, qword ptr [rsp+128]\n"
@@ -18962,6 +20272,7 @@ __asm__(
 "mov qword ptr [rdi], r14\n""mov qword ptr [rsi], r15\n""mov eax, 1\n"
 "pop r15\n""pop r14\n""pop r13\n""pop r12\n""pop rsi\n""pop rdi\n""pop rbp\n""pop rbx\n""ret\n"
 ".att_syntax prefix\n");
+#endif
 template<size_t CAP>
 inline bool fLehmer2Add(FU<CAP> &ox, FU<CAP> &oy, const FU<CAP> &x, const FU<CAP> &y,
                         u64 a00, u64 a01, u64 a10, u64 a11) {
@@ -19527,9 +20838,15 @@ inline bool modInverse(const BigInt &a, const BigInt &m, BigInt &inv) {
     const BigInt *ap = &a;
     if (a.neg || cmpAbs(a, m) >= 0) { amStorage = modPos(a, m); ap = &amStorage; }
     if (ap->isZero()) return false;
-    if (m.d.size() >= 3) {              // ��ģ����Lehmer ����ŷ����� (ģ��ֻҪ x ��)
+    if (m.d.size() >= 3) {
         BigInt dummy;
-        BigInt g = egcdLehmerT<false>(*ap, m, inv, dummy);
+        size_t kmx = ap->d.size() > m.d.size() ? ap->d.size() : m.d.size();
+        BigInt g;
+        if (kmx <= 18) g = leh::egcdLehmerFixed<false, 24>(*ap, m, inv, dummy);
+        else if (kmx <= 34) g = leh::egcdLehmerFixed<false, 40>(*ap, m, inv, dummy);
+        else if (kmx <= 54) g = leh::egcdLehmerFixed<false, 60>(*ap, m, inv, dummy);
+        else if (kmx <= 58) g = leh::egcdLehmerFixed<false, 72>(*ap, m, inv, dummy);
+        else g = egcdLehmerT<false>(*ap, m, inv, dummy);
         if (!g.isOne()) return false;
         if (!inv.neg && cmpAbs(inv, m) < 0) return true;
         if (inv.neg && cmpAbs(inv, m) < 0) {
@@ -19727,6 +21044,7 @@ struct MontCtx {
 };
 
 #if defined(__x86_64__) && defined(__GNUC__)
+#if GJ_WIN64_GNU_ASM
 __asm__(
 ".text\n"
 ".intel_syntax noprefix\n"
@@ -19950,9 +21268,10 @@ __asm__(
 "pop rbx\n"
 "ret\n"
 ".att_syntax prefix\n");
+#endif
 extern "C" void gjbin_montmul16u(const u64 *mod, u64 n0, const u64 *a, const u64 *b, u64 *out);
 // GJBIN_NT_MONT_ASM_BEGIN
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
+#if GJ_WIN64_GNU_ASM
 __asm__(R"XM(
 .text
 .intel_syntax noprefix
@@ -26039,11 +27358,13 @@ inline void montSqr16b(const MontCtx &ctx, const u64 *a, u64 *out) {
 // out = a * b * R^{-1} mod m; a,b,out length n; scratch length >= 2n+4
 inline void montMulRaw(const MontCtx &ctx, const u64 *a, const u64 *b, u64 *out, u64 *tmp) {
     const int n = ctx.n;
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-    if (n == 16) { gjbin_montmul16u(ctx.mod.data(), ctx.n0inv, a, b, out); return; }
-    if (n == 4)  { gjbin_montmul4u(ctx.mod.data(), ctx.n0inv, a, b, out); return; }
-    if (n == 8)  { gjbin_montmul8u(ctx.mod.data(), ctx.n0inv, a, b, out); return; }
-    if (n == 32) { gjbin_montmul32u(ctx.mod.data(), ctx.n0inv, a, b, out); return; }
+#if GJ_WIN64_GNU_ASM
+    if (gjcpu::hasBmi2() && gjcpu::hasAdx()) {
+        if (n == 16) { gjbin_montmul16u(ctx.mod.data(), ctx.n0inv, a, b, out); return; }
+        if (n == 4)  { gjbin_montmul4u(ctx.mod.data(), ctx.n0inv, a, b, out); return; }
+        if (n == 8)  { gjbin_montmul8u(ctx.mod.data(), ctx.n0inv, a, b, out); return; }
+        if (n == 32) { gjbin_montmul32u(ctx.mod.data(), ctx.n0inv, a, b, out); return; }
+    }
 #endif
     if (n == 16) {
         montMulCIOS<16>(ctx, a, b, out);
@@ -26205,8 +27526,8 @@ inline void montSqr16sos(const MontCtx &ctx, const u64 *a, u64 *out) {
 }
 
 inline void montSqrRaw(const MontCtx &ctx, const u64 *a, u64 *out, u64 *tmp) {
-#if defined(__x86_64__) && defined(__GNUC__) && defined(_WIN32)
-    {
+#if GJ_WIN64_GNU_ASM
+    if (gjcpu::hasBmi2() && gjcpu::hasAdx()) {
         const int n = ctx.n;
         if (n == 16) { gjbin_montsqr16u(ctx.mod.data(), ctx.n0inv, a, out); return; }
         if (n == 4)  { gjbin_montsqr4u(ctx.mod.data(), ctx.n0inv, a, out); return; }
@@ -28485,6 +29806,151 @@ inline int DigitSum(const BigInt &x) {
     return sum;
 }
 inline BigInt Isqrt(const BigInt &n) { return expr::isqrtBig(absVal(n)); }
+
+// ============================================================
+// K3: GJ_Radix<BASE> -- thin character/chunk/I/O adapter over
+// the one generic BigInt small-mul / small-div arithmetic.
+// No per-base arithmetic kernel is copied.  Base 10 uses the
+// existing BigInt decimal parser/toDec path unchanged; base 2..36
+// share one runtime-parameterized implementation.
+// ============================================================
+namespace gjradix {
+inline int digitOf(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    return -1;
+}
+inline char charOf(int d) { return d < 10 ? (char)('0' + d) : (char)('a' + d - 10); }
+inline void chunkInfo(int base, u64 &mul, int &digits) {
+    u64 p = 1; int k = 0;
+    while (p <= 0xFFFFFFFFULL / (u64)base) { p *= (u64)base; k++; }
+    mul = p; digits = k;
+}
+inline bool parseBig(const std::string &text, int base, BigInt &out, std::string *err) {
+    if (err) err->clear();
+    out = BigInt();
+    if (base < 2 || base > 36) { if (err) *err = "base must be in 2..36"; return false; }
+    size_t i = 0, j = text.size();
+    while (i < j && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) i++;
+    while (j > i && (text[j-1] == ' ' || text[j-1] == '\t' || text[j-1] == '\r' || text[j-1] == '\n')) j--;
+    if (i >= j) { if (err) *err = "empty number"; return false; }
+    int sign = 1;
+    if (text[i] == '+' || text[i] == '-') { if (text[i] == '-') sign = -1; i++; if (i >= j) { if (err) *err = "empty number"; return false; } }
+    while (i < j && text[i] == '0') i++;
+    bool any = (i < j) || (j > 0 && i >= j);
+    // any must reflect at least one digit existed, including zeros
+    size_t digitStart = i;
+    (void)digitStart;
+    // Re-scan to verify zeros-only text still returns zero.
+    // (i advanced past leading zeros; if i == j there was at least one '0' before sign? verify below)
+    if (i == j) {
+        if (text[i-1] == '+' || text[i-1] == '-') { if (err) *err = "empty number"; return false; }
+        out = BigInt(); return true;
+    }
+    any = false;
+    u64 M = 1; int K = 0; chunkInfo(base, M, K);
+    while (i < j) {
+        u64 chunk = 0; int cnt = 0;
+        while (i < j && cnt < K) {
+            int d = digitOf(text[i]);
+            if (d < 0 || d >= base) { if (err) *err = "illegal digit"; return false; }
+            chunk = chunk * (u64)base + (u64)d;
+            i++; cnt++; any = true;
+        }
+        if (cnt == 0) break;
+        u64 mul = 1;
+        for (int t = 0; t < cnt; t++) mul *= (u64)base;
+        if (out.isZero()) { if (chunk) { out.d.push_back(chunk); } }
+        else { out.mulSmallInPlace(mul); out.addSmallInPlace(chunk); }
+    }
+    if (!any) { if (err) *err = "empty number"; return false; }
+    out.norm();
+    out.neg = (sign < 0) && !out.isZero();
+    return true;
+}
+inline std::string formatBig(const BigInt &x, int base, std::string *err) {
+    if (err) err->clear();
+    if (base < 2 || base > 36) { if (err) *err = "base must be in 2..36"; return "ERR: base must be in 2..36"; }
+    if (base == 10) return x.toDec();
+    if (x.isZero()) return "0";
+    BigInt cur = x;
+    bool neg = cur.neg && !cur.isZero();
+    cur.neg = false;
+    u64 D = 1; int K = 0; chunkInfo(base, D, K);
+    std::string rev;
+    while (!cur.isZero()) {
+        BigInt q; u64 rem = 0;
+        divmodSmall(cur, D, q, rem);
+        for (int t = 0; t < K; t++) {
+            rev.push_back(charOf((int)(rem % (u64)base)));
+            rem /= (u64)base;
+            if (q.isZero() && rem == 0) break;
+        }
+        cur = q;
+    }
+    while (rev.size() > 1 && rev.back() == '0') rev.pop_back();
+    std::string out;
+    if (neg) out.push_back('-');
+    for (size_t i = rev.size(); i-- > 0;) out.push_back(rev[i]);
+    return out;
+}
+} // namespace gjradix
+
+template <int BASE>
+struct GJ_Radix {
+    static_assert(BASE >= 2 && BASE <= 36, "GJ_Radix: base must be in 2..36");
+    static bool parse(const std::string &text, BigInt &out, std::string *err = 0) {
+        if (BASE == 10) {
+            if (err) err->clear();
+            size_t a = 0, b = text.size();
+            while (a < b && (text[a] == ' ' || text[a] == '\t' || text[a] == '\r' || text[a] == '\n')) a++;
+            while (b > a && (text[b-1] == ' ' || text[b-1] == '\t' || text[b-1] == '\r' || text[b-1] == '\n')) b--;
+            if (a >= b) { if (err) *err = "empty number"; return false; }
+            std::string norm;
+            size_t i = a;
+            if (text[i] == '+' || text[i] == '-') { if (text[i] == '-') norm.push_back('-'); i++; }
+            if (i >= b) { if (err) *err = "empty number"; return false; }
+            for (; i < b; i++) {
+                if (text[i] < '0' || text[i] > '9') { if (err) *err = "bad decimal"; return false; }
+                norm.push_back(text[i]);
+            }
+            try { out = BigInt(norm); return true; }
+            catch (const std::exception &e) { if (err) *err = e.what(); return false; }
+        }
+        return gjradix::parseBig(text, BASE, out, err);
+    }
+    static BigInt fromString(const std::string &text) {
+        BigInt out; std::string err;
+        if (!parse(text, out, &err)) throw std::invalid_argument("GJ_Radix: " + err);
+        return out;
+    }
+    static std::string format(const BigInt &x) {
+        if (BASE == 10) return x.toDec();
+        std::string err;
+        std::string r = gjradix::formatBig(x, BASE, &err);
+        if (!err.empty()) throw std::invalid_argument("GJ_Radix: " + err);
+        return r;
+    }
+};
+
+inline std::string ToBase(const BigInt &x, int base) {
+    std::string err;
+    std::string r = gjradix::formatBig(x, base, &err);
+    return err.empty() ? r : std::string("ERR: ") + err;
+}
+inline BigInt FromBase(const std::string &s, int base) {
+    BigInt out; std::string err;
+    if (!gjradix::parseBig(s, base, out, &err)) throw std::invalid_argument("GJ_Radix: " + err);
+    return out;
+}
+inline std::string dec_to_base(const std::string &dec, int base) {
+    try { return ToBase(BigInt(dec), base); } catch (const std::exception &e) { return std::string("ERR: ") + e.what(); }
+}
+inline std::string base_to_dec(const std::string &s, int base) {
+    try { return FromBase(s, base).toDec(); } catch (const std::exception &e) { return std::string("ERR: ") + e.what(); }
+}
+
 
 } // namespace gjbin
 #endif

@@ -1,0 +1,8 @@
+module sub_chain;
+// Left-associative subtraction and unary minus.
+fn main() -> bigint {
+  let a: bigint = 1000000000000000000000000000000;
+  let b: bigint = 1;
+  let c: bigint = 999999999999999999999999999999;
+  return -a - b + c + 123456789;
+}

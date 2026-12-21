@@ -1,0 +1,9 @@
+module @loop_demo {
+  func @main() -> bigint {
+  ^entry:
+    %a: bigint = bigint.const 1
+    br ^exit(%a)
+  ^exit(%r: bigint):
+    ret %r
+  }
+}

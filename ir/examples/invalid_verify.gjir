@@ -1,0 +1,7 @@
+module @bad_verify {
+  func @main() -> bigint {
+  ^entry:
+    %r: bigint = bigint.add %missing, %missing
+    ret %r
+  }
+}

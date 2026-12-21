@@ -1,0 +1,12 @@
+module @powmod_demo {
+  func @main() -> bigint {
+  ^entry:
+    %a: bigint = bigint.const 12345678901234567890
+    %b: bigint = bigint.const 98765432109876543210
+    %m: bigint = bigint.mul %a, %b
+    %e: bigint = bigint.const 65537
+    %mod: bigint = bigint.const 1000000007
+    %r: bigint = bigint.powmod %m, %e, %mod
+    ret %r
+  }
+}

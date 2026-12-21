@@ -1,0 +1,13 @@
+module @carry_demo {
+  func @main() -> bigint {
+  ^entry:
+    %a: bigint = bigint.const 111111111111111111111111111111111111111111
+    %b: bigint = bigint.const 222222222222222222222222222222222222222222
+    %c: bigint = bigint.const 333333333333333333333333333333333333333333
+    %d: bigint = bigint.const 444444444444444444444444444444444444444444
+    %t1: bigint = bigint.add %a, %b
+    %t2: bigint = bigint.add %t1, %c
+    %r: bigint = bigint.add %t2, %d
+    ret %r
+  }
+}

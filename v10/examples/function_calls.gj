@@ -1,0 +1,13 @@
+module function_calls;
+// Non-recursive helper functions with parameters and lets, inlined at lowering.
+fn square(x: bigint) -> bigint {
+  return x * x;
+}
+fn add_mul(a: bigint, b: bigint) -> bigint {
+  let s: bigint = add(a, b);
+  return mul(s, b);
+}
+fn main() -> bigint {
+  let x: bigint = 12345678901234567890;
+  return sub(square(x), add_mul(7, 11));
+}

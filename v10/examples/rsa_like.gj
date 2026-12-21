@@ -1,0 +1,8 @@
+module rsa_like;
+// RSA-style modular exponentiation over a 256-bit modulus.
+fn main() -> bigint {
+  let n: bigint = 115792089237316195423570985008687907853269984665640564039457584007913129639747;
+  let e: bigint = 65537;
+  let msg: bigint = 987654321098765432109876543210987654321;
+  return powmod(msg, e, n);
+}

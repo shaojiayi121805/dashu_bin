@@ -1,0 +1,8 @@
+module powmod_builtin;
+// Builtin modular exponentiation.
+fn main() -> bigint {
+  let base: bigint = 2;
+  let exp: bigint = 1000;
+  let mod: bigint = 1000000007;
+  return powmod(base, exp, mod);
+}
