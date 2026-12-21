@@ -3446,7 +3446,7 @@ inline std::pair<BigInt, BigInt> DivMod(const BigInt &a, const BigInt &b) {
     }
     BigInt bb = GJ_::absVal(b);
     GJ_::divmodFast(aa, bb, q, r);
-    BigInt::Priv::N(q) = !q.isZero();
+    BigInt::Priv::N(q) = false;
     BigInt::Priv::N(r) = !r.isZero();
     return std::make_pair(q, r);
 }
@@ -4445,18 +4445,19 @@ inline BigInt egcdClassic(const BigInt &a, const BigInt &b, BigInt &x, BigInt &y
 inline BigInt Egcd(const BigInt &a, const BigInt &b, BigInt &x, BigInt &y);
 inline bool ModInverse(const BigInt &a, const BigInt &m, BigInt &inv) {
     using namespace GJ_;
-    if (m.isZero() || cmpAbs(m, one()) == 0) return false;
-    BigInt x, y;
+    if (m.isZero()) return false;
+    BigInt mm = absVal(m);
+    if (cmpAbs(mm, one()) == 0) return false;
     BigInt aa = a;
-    if (cmpAbs(a, m) >= 0) aa = DivMod(a, m).second;
-    BigInt g = Egcd(aa, m, x, y);
+    if (cmpAbs(aa, mm) >= 0) aa = DivMod(aa, mm).second;
+    if (BigInt::Priv::N(aa)) aa = add(aa, mm);
+    BigInt x, y;
+    BigInt g = Egcd(aa, mm, x, y);
     if (cmpAbs(g, one()) != 0) return false;
-    if (cmpAbs(x, m) >= 0) x = DivMod(x, m).second;
-    if (BigInt::Priv::N(x)) {
-        inv = add(x, m);
-    } else {
-        inv = x;
-    }
+    BigInt xx = x;
+    if (cmpAbs(xx, mm) >= 0) xx = DivMod(xx, mm).second;
+    if (BigInt::Priv::N(xx)) xx = add(xx, mm);
+    inv = xx;
     return true;
 }
 
@@ -4852,13 +4853,17 @@ inline std::string Gcd(const std::string &a, const std::string &b) {
 
 inline BigInt Egcd(const BigInt &a, const BigInt &b, BigInt &x, BigInt &y) {
     using namespace GJ_;
-    if (a.isZero() || b.isZero() || BigInt::Priv::L(a) <= 24 || BigInt::Priv::L(b) <= 24) {
-        return egcdClassic(a, b, x, y);
-    }
     bool na = BigInt::Priv::N(a), nb = BigInt::Priv::N(b);
     BigInt aa = na ? sub(BigInt(), a) : a;
     BigInt bb = nb ? sub(BigInt(), b) : b;
-    if (cmpAbs(aa, bb) < 0) std::swap(aa, bb);
+    if (a.isZero() || b.isZero() || BigInt::Priv::L(aa) <= 24 || BigInt::Priv::L(bb) <= 24) {
+        BigInt g = egcdClassic(aa, bb, x, y);
+        if (na && !x.isZero()) x = sub(BigInt(), x);
+        if (nb && !y.isZero()) y = sub(BigInt(), y);
+        return g;
+    }
+    bool swapped = false;
+    if (cmpAbs(aa, bb) < 0) { std::swap(aa, bb); swapped = true; }
     GjHMat M = gjHalfGcdT(aa, bb, 4, 0);
     BigInt u, v;
     gjHApply(M, aa, bb, u, v);
@@ -4869,10 +4874,11 @@ inline BigInt Egcd(const BigInt &a, const BigInt &b, BigInt &x, BigInt &y) {
     BigInt g = egcdClassic(uu, vv, al, be);
     if (nu && !al.isZero()) al = sub(BigInt(), al);
     if (nv && !be.isZero()) be = sub(BigInt(), be);
-    x = add(mul(M.a, al), mul(M.c, be));
-    y = add(mul(M.b, al), mul(M.d, be));
-    if (na && !x.isZero()) x = sub(BigInt(), x);
-    if (nb && !y.isZero()) y = sub(BigInt(), y);
+    BigInt rx = add(mul(M.a, al), mul(M.c, be));
+    BigInt ry = add(mul(M.b, al), mul(M.d, be));
+    if (swapped) std::swap(rx, ry);
+    x = na && !rx.isZero() ? sub(BigInt(), rx) : rx;
+    y = nb && !ry.isZero() ? sub(BigInt(), ry) : ry;
     return g;
 }
 
@@ -8708,6 +8714,8 @@ static inline u64 gjbin_add_n_fast(u64 *r, const u64 *a, const u64 *b, size_t n)
     return gjbin_add_n(r, a, b, n);
 #else
     if (n <= GJBIN_SSE2_MIN) return gjbin_scalar_add_n(r, a, b, n);
+    // SIMD 核在进位传播回退时会先写 r 再重算；r 与输入完全重合时直接走标量，避免重算读到已改写的输入。
+    if (r == a || r == b) return gjbin_scalar_add_n(r, a, b, n);
     const int be = gjcpu::activeBackend();
     for (size_t k = 0; k < sizeof(GJ_ADD_TABLE) / sizeof(GJ_ADD_TABLE[0]); k++) {
         const GjBinAddSubDesc &e = GJ_ADD_TABLE[k];
@@ -8723,6 +8731,8 @@ static inline u64 gjbin_sub_n_fast(u64 *r, const u64 *a, const u64 *b, size_t n)
     return gjbin_sub_n(r, a, b, n);
 #else
     if (n <= GJBIN_SSE2_MIN) return gjbin_scalar_sub_n(r, a, b, n);
+    // 同上：SIMD 核回退前可能已写 r，输出与输入完全同址时直接走标量。
+    if (r == a || r == b) return gjbin_scalar_sub_n(r, a, b, n);
     const int be = gjcpu::activeBackend();
     for (size_t k = 0; k < sizeof(GJ_SUB_TABLE) / sizeof(GJ_SUB_TABLE[0]); k++) {
         const GjBinAddSubDesc &e = GJ_SUB_TABLE[k];
@@ -15799,11 +15809,27 @@ __asm__(
 "ret\n"
 " .att_syntax prefix\n");
 #endif
+// r17 narrow fixed-size kernels (Win64 x64, BMI2/ADX fast path).
+#if GJ_WIN64_GNU_ASM
+extern "C" void gjbin_mul_eq1u(u64 *r, const u64 *a, const u64 *b);
+extern "C" void gjbin_mul_eq2u(u64 *r, const u64 *a, const u64 *b);
+extern "C" void gjbin_sqr1u(u64 *r, const u64 *a);
+extern "C" void gjbin_sqr2u(u64 *r, const u64 *a);
+extern "C" void gjbin_sqr3u(u64 *r, const u64 *a);
+extern "C" void gjbin_sqr4u(u64 *r, const u64 *a);
+#endif
+
 inline void mulRaw(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r) {
+    if (na == 0 || nb == 0) {
+        if (na + nb) std::memset(r, 0, (na + nb) * sizeof(u64));
+        return;
+    }
 #if GJ_WIN64_GNU_ASM
     if (gjcpu::hasBmi2() && gjcpu::hasAdx()) {
         if (na == nb) {
             switch (nb) {
+                case 1: gjbin_mul_eq1u(r, a, b); return;
+                case 2: gjbin_mul_eq2u(r, a, b); return;
                 case 5: gjbin_mul_basecase_sq5(r, a, na, b, nb); return;
                 case 6: gjbin_mul_basecase_sq6(r, a, na, b, nb); return;
                 case 7: gjbin_mul_basecase_sq7(r, a, na, b, nb); return;
@@ -15852,8 +15878,319 @@ inline void mulRaw(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r) {
         }
     }
 }
+// r17 narrow fixed-size microkernels (Win64 GNU asm, BMI2/ADX fast path).
+// square: sum off-diagonal products, double once, add diagonal squares.
+// mul_eqN: unrolled N x N basecase for very small equal-length operands.
+#if GJ_WIN64_GNU_ASM
+__asm__(
+".text\n"
+".intel_syntax noprefix\n"
+".globl gjbin_sqr1u\n"
+".weak gjbin_sqr1u\n"
+"gjbin_sqr1u:\n"
+"mov rax, qword ptr [rdx]\n"
+"mul qword ptr [rdx]\n"
+"mov qword ptr [rcx], rax\n"
+"mov qword ptr [rcx+8], rdx\n"
+"ret\n"
+".globl gjbin_mul_eq1u\n"
+".weak gjbin_mul_eq1u\n"
+"gjbin_mul_eq1u:\n"
+"mov rax, qword ptr [rdx]\n"
+"mul qword ptr [r8]\n"
+"mov qword ptr [rcx], rax\n"
+"mov qword ptr [rcx+8], rdx\n"
+"ret\n"
+".globl gjbin_sqr2u\n"
+".weak gjbin_sqr2u\n"
+"gjbin_sqr2u:\n"
+"mov r10, rcx\n"
+"mov r11, rdx\n"
+"pxor xmm0, xmm0\n"
+"movdqu xmmword ptr [r10+0], xmm0\n"
+"movdqu xmmword ptr [r10+16], xmm0\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+8]\n"
+"add qword ptr [r10+8], rax\n"
+"adc qword ptr [r10+16], rdx\n"
+"adc qword ptr [r10+24], 0\n"
+"xor r8d, r8d\n"
+"mov rax, qword ptr [r10+0]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+0], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+8]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+8], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+16]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+16], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+24]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+24], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+0]\n"
+"add qword ptr [r10+0], rax\n"
+"adc qword ptr [r10+8], rdx\n"
+"adc qword ptr [r10+16], 0\n"
+"adc qword ptr [r10+24], 0\n"
+"mov rax, qword ptr [r11+8]\n"
+"mul qword ptr [r11+8]\n"
+"add qword ptr [r10+16], rax\n"
+"adc qword ptr [r10+24], rdx\n"
+"ret\n"
+".globl gjbin_mul_eq2u\n"
+".weak gjbin_mul_eq2u\n"
+"gjbin_mul_eq2u:\n"
+"mov r10, rcx\n"
+"mov r11, rdx\n"
+"pxor xmm0, xmm0\n"
+"movdqu xmmword ptr [r10+0], xmm0\n"
+"movdqu xmmword ptr [r10+16], xmm0\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r8+0]\n"
+"add qword ptr [r10+0], rax\n"
+"adc qword ptr [r10+8], rdx\n"
+"adc qword ptr [r10+16], 0\n"
+"adc qword ptr [r10+24], 0\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r8+8]\n"
+"add qword ptr [r10+8], rax\n"
+"adc qword ptr [r10+16], rdx\n"
+"adc qword ptr [r10+24], 0\n"
+"mov rax, qword ptr [r11+8]\n"
+"mul qword ptr [r8+0]\n"
+"add qword ptr [r10+8], rax\n"
+"adc qword ptr [r10+16], rdx\n"
+"adc qword ptr [r10+24], 0\n"
+"mov rax, qword ptr [r11+8]\n"
+"mul qword ptr [r8+8]\n"
+"add qword ptr [r10+16], rax\n"
+"adc qword ptr [r10+24], rdx\n"
+"ret\n"
+".globl gjbin_sqr3u\n"
+".weak gjbin_sqr3u\n"
+"gjbin_sqr3u:\n"
+"mov r10, rcx\n"
+"mov r11, rdx\n"
+"pxor xmm0, xmm0\n"
+"movdqu xmmword ptr [r10+0], xmm0\n"
+"movdqu xmmword ptr [r10+16], xmm0\n"
+"movdqu xmmword ptr [r10+32], xmm0\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+8]\n"
+"add qword ptr [r10+8], rax\n"
+"adc qword ptr [r10+16], rdx\n"
+"adc qword ptr [r10+24], 0\n"
+"adc qword ptr [r10+32], 0\n"
+"adc qword ptr [r10+40], 0\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+16]\n"
+"add qword ptr [r10+16], rax\n"
+"adc qword ptr [r10+24], rdx\n"
+"adc qword ptr [r10+32], 0\n"
+"adc qword ptr [r10+40], 0\n"
+"mov rax, qword ptr [r11+8]\n"
+"mul qword ptr [r11+16]\n"
+"add qword ptr [r10+24], rax\n"
+"adc qword ptr [r10+32], rdx\n"
+"adc qword ptr [r10+40], 0\n"
+"xor r8d, r8d\n"
+"mov rax, qword ptr [r10+0]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+0], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+8]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+8], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+16]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+16], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+24]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+24], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+32]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+32], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+40]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+40], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+0]\n"
+"add qword ptr [r10+0], rax\n"
+"adc qword ptr [r10+8], rdx\n"
+"adc qword ptr [r10+16], 0\n"
+"adc qword ptr [r10+24], 0\n"
+"adc qword ptr [r10+32], 0\n"
+"adc qword ptr [r10+40], 0\n"
+"mov rax, qword ptr [r11+8]\n"
+"mul qword ptr [r11+8]\n"
+"add qword ptr [r10+16], rax\n"
+"adc qword ptr [r10+24], rdx\n"
+"adc qword ptr [r10+32], 0\n"
+"adc qword ptr [r10+40], 0\n"
+"mov rax, qword ptr [r11+16]\n"
+"mul qword ptr [r11+16]\n"
+"add qword ptr [r10+32], rax\n"
+"adc qword ptr [r10+40], rdx\n"
+"ret\n"
+".globl gjbin_sqr4u\n"
+".weak gjbin_sqr4u\n"
+"gjbin_sqr4u:\n"
+"mov r10, rcx\n"
+"mov r11, rdx\n"
+"pxor xmm0, xmm0\n"
+"movdqu xmmword ptr [r10+0], xmm0\n"
+"movdqu xmmword ptr [r10+16], xmm0\n"
+"movdqu xmmword ptr [r10+32], xmm0\n"
+"movdqu xmmword ptr [r10+48], xmm0\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+8]\n"
+"add qword ptr [r10+8], rax\n"
+"adc qword ptr [r10+16], rdx\n"
+"adc qword ptr [r10+24], 0\n"
+"adc qword ptr [r10+32], 0\n"
+"adc qword ptr [r10+40], 0\n"
+"adc qword ptr [r10+48], 0\n"
+"adc qword ptr [r10+56], 0\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+16]\n"
+"add qword ptr [r10+16], rax\n"
+"adc qword ptr [r10+24], rdx\n"
+"adc qword ptr [r10+32], 0\n"
+"adc qword ptr [r10+40], 0\n"
+"adc qword ptr [r10+48], 0\n"
+"adc qword ptr [r10+56], 0\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+24]\n"
+"add qword ptr [r10+24], rax\n"
+"adc qword ptr [r10+32], rdx\n"
+"adc qword ptr [r10+40], 0\n"
+"adc qword ptr [r10+48], 0\n"
+"adc qword ptr [r10+56], 0\n"
+"mov rax, qword ptr [r11+8]\n"
+"mul qword ptr [r11+16]\n"
+"add qword ptr [r10+24], rax\n"
+"adc qword ptr [r10+32], rdx\n"
+"adc qword ptr [r10+40], 0\n"
+"adc qword ptr [r10+48], 0\n"
+"adc qword ptr [r10+56], 0\n"
+"mov rax, qword ptr [r11+8]\n"
+"mul qword ptr [r11+24]\n"
+"add qword ptr [r10+32], rax\n"
+"adc qword ptr [r10+40], rdx\n"
+"adc qword ptr [r10+48], 0\n"
+"adc qword ptr [r10+56], 0\n"
+"mov rax, qword ptr [r11+16]\n"
+"mul qword ptr [r11+24]\n"
+"add qword ptr [r10+40], rax\n"
+"adc qword ptr [r10+48], rdx\n"
+"adc qword ptr [r10+56], 0\n"
+"xor r8d, r8d\n"
+"mov rax, qword ptr [r10+0]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+0], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+8]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+8], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+16]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+16], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+24]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+24], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+32]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+32], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+40]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+40], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+48]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+48], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r10+56]\n"
+"mov r9, rax\n"
+"shld rax, r8, 1\n"
+"mov qword ptr [r10+56], rax\n"
+"mov r8, r9\n"
+"mov rax, qword ptr [r11+0]\n"
+"mul qword ptr [r11+0]\n"
+"add qword ptr [r10+0], rax\n"
+"adc qword ptr [r10+8], rdx\n"
+"adc qword ptr [r10+16], 0\n"
+"adc qword ptr [r10+24], 0\n"
+"adc qword ptr [r10+32], 0\n"
+"adc qword ptr [r10+40], 0\n"
+"adc qword ptr [r10+48], 0\n"
+"adc qword ptr [r10+56], 0\n"
+"mov rax, qword ptr [r11+8]\n"
+"mul qword ptr [r11+8]\n"
+"add qword ptr [r10+16], rax\n"
+"adc qword ptr [r10+24], rdx\n"
+"adc qword ptr [r10+32], 0\n"
+"adc qword ptr [r10+40], 0\n"
+"adc qword ptr [r10+48], 0\n"
+"adc qword ptr [r10+56], 0\n"
+"mov rax, qword ptr [r11+16]\n"
+"mul qword ptr [r11+16]\n"
+"add qword ptr [r10+32], rax\n"
+"adc qword ptr [r10+40], rdx\n"
+"adc qword ptr [r10+48], 0\n"
+"adc qword ptr [r10+56], 0\n"
+"mov rax, qword ptr [r11+24]\n"
+"mul qword ptr [r11+24]\n"
+"add qword ptr [r10+48], rax\n"
+"adc qword ptr [r10+56], rdx\n"
+"ret\n"
+".att_syntax prefix\n");
+#endif
+
 inline void sqrRaw(const u64 *a, size_t n, u64 *r) {
 #if GJ_WIN64_GNU_ASM
+    if (n > 0 && n <= 4 && gjcpu::hasBmi2() && gjcpu::hasAdx()) {
+        switch (n) {
+            case 1: gjbin_sqr1u(r, a); return;
+            case 2: gjbin_sqr2u(r, a); return;
+            case 3: gjbin_sqr3u(r, a); return;
+            case 4: gjbin_sqr4u(r, a); return;
+        }
+    }
+    if (((n >= 5 && n <= 14) || (n >= 25 && n <= 28)) && gjcpu::hasBmi2() && gjcpu::hasAdx()) {
+        mulRaw(a, n, a, n, r);
+        return;
+    }
     std::memset(r, 0, 2 * n * sizeof(u64));
     for (size_t i = 0; i + 1 < n; i++) {
         u64 c = gjbin_addmul1u(r + 2 * i + 1, a + i + 1, n - i - 1, a[i]);
@@ -15893,6 +16230,11 @@ inline void sqrRaw(const u64 *a, size_t n, u64 *r) {
 // ------------------------------------------------------------
 #ifndef GJBIN_TOOM_THRESH
 #define GJBIN_TOOM_THRESH 384
+#endif
+#ifndef GJBIN_TOOM4_THRESH
+// Toom-4 correctness is verified, but 7-way split (two waves on 5 fast executors)
+// measured slower than Toom-3 on the target machine; opt in by overriding.
+#define GJBIN_TOOM4_THRESH 1000000000
 #endif
 #ifndef GJBIN_TOOM_MUL_THRESH
 #define GJBIN_TOOM_MUL_THRESH 256
@@ -16245,7 +16587,7 @@ struct SpinPool {
         std::atomic<unsigned> gen;
         void (*fn)(int, void *);
         void *ctx;
-        int mode;
+        std::atomic<int> mode;
     } fast;
     struct alignas(64) DoneSlot { std::atomic<unsigned> v; };
     DoneSlot done[4];
@@ -16285,7 +16627,7 @@ struct SpinPool {
 #endif
     }
     SpinPool() : busy(false), slotGen(0), nw(0), cpuCnt(0) {
-        fast.gen.store(0); fast.fn = nullptr; fast.ctx = nullptr; fast.mode = 0;
+        fast.gen.store(0); fast.fn = nullptr; fast.ctx = nullptr; fast.mode.store(0, std::memory_order_relaxed);
         for (int i = 0; i < MAXW; i++) done[i].v.store(0);
         if (GJBIN_DISABLE_PAR) return;
         unsigned hc = gjHardwareThreads();
@@ -16315,7 +16657,7 @@ struct SpinPool {
                 } while (g == seen);
             }
             seen = g;
-            if (fast.mode == 1) {
+            if (fast.mode.load(std::memory_order_relaxed) == 1) {
                 if (id < 2) {
                     fast.fn(id, fast.ctx);
                     done[id].v.store(seen, std::memory_order_release);
@@ -16325,7 +16667,10 @@ struct SpinPool {
             ParJob *j = &slots[seen & 31];
             for (;;) {
                 int idx = j->next.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= j->total) break;
+                if (idx >= j->total) {
+                    j->finished.fetch_add(1, std::memory_order_release);
+                    break;
+                }
                 j->fn(idx, j->ctx);
                 j->finished.fetch_add(1, std::memory_order_release);
             }
@@ -16343,7 +16688,7 @@ struct SpinPool {
         int ng = slotGen + 1;
         slotGen = ng;
         if (total == 3 && nw >= 2) {
-            fast.fn = fn; fast.ctx = ctx; fast.mode = 1;
+            fast.fn = fn; fast.ctx = ctx; fast.mode.store(1, std::memory_order_relaxed);
             fast.gen.store((unsigned)ng, std::memory_order_release);
             fn(2, ctx);
             int pc = 0;
@@ -16355,7 +16700,7 @@ struct SpinPool {
             ParJob &j = slots[ng & 31];
             j.fn = fn; j.ctx = ctx; j.total = total;
             j.next.store(0); j.finished.store(0);
-            fast.mode = 0;
+            fast.mode.store(0, std::memory_order_relaxed);
             fast.gen.store((unsigned)ng, std::memory_order_release);
             for (;;) {
                 int idx = j.next.fetch_add(1, std::memory_order_relaxed);
@@ -16363,7 +16708,7 @@ struct SpinPool {
                 fn(idx, ctx);
                 j.finished.fetch_add(1, std::memory_order_release);
             }
-            while (j.finished.load(std::memory_order_acquire) < total) gjCpuPause();
+            while (j.finished.load(std::memory_order_acquire) < total + nw) gjCpuPause();
         }
         busy.store(false, std::memory_order_release);
     }
@@ -16502,11 +16847,303 @@ inline void toom3SqrA(const u64 *a, size_t n, u64 *r, u64 *sc) {
     toomInterp(P, false, W, t, 2 * n, r, save);
 }
 
+// ---- Toom-4 (0, 1, -1, 2, -2, 3, inf) and unequal Toom-3 ----
+inline TVal tvMulU(TVal x, u64 m, u64 *out, size_t L) {
+    u128 carry = 0;
+    for (size_t i = 0; i < L; i++) {
+        u128 cur = (u128)x.p[i] * m + carry;
+        out[i] = (u64)cur;
+        carry = cur >> 64;
+    }
+    return {out, L, x.neg};
+}
+inline TVal tvDivU(TVal x, u64 d, u64 *out, size_t L) {
+    if ((d & (d - 1)) == 0) {
+        unsigned sh = 0; while (((u64)1 << sh) < d) sh++;
+        if (sh == 0) { if (out != x.p) std::memcpy(out, x.p, L * sizeof(u64)); return {out, L, x.neg}; }
+        u64 carry = 0;
+        for (size_t i = L; i-- > 0;) {
+            u64 v = x.p[i];
+            out[i] = (v >> sh) | (sh < 64 ? (carry << (64 - sh)) : 0);
+            carry = v & ((sh < 64 ? ((u64)1 << sh) : 0) - 1);
+        }
+        return {out, L, x.neg};
+    }
+    // Small non-power-of-two divisor: use 64-bit divisions instead of __udivti3.
+    u64 Q = ~(u64)0 / d;
+    u64 R = 1 + (~(u64)0 % d); // 2^64 = Q*d + R
+    u64 rem = 0;
+    for (size_t i = L; i-- > 0;) {
+        u64 limb = x.p[i];
+        u128 t = (u128)rem * R + limb;
+        u64 hi = (u64)(t >> 64), lo = (u64)t;
+        u64 qadd, nrem;
+        if (hi == 0) { qadd = lo / d; nrem = lo % d; }
+        else {
+            u64 s = lo + R; // < d^2 + d, cannot overflow for small d
+            qadd = Q + s / d; nrem = s % d;
+        }
+        out[i] = rem * Q + qadd;
+        rem = nrem;
+    }
+    return {out, L, x.neg};
+}
+inline TVal tvEval4Raw(const u64 *a, size_t na, size_t t, int point, u64 *out, size_t EL,
+                       u64 *tmp1, u64 *tmp2) {
+    bool neg = false;
+    if (point == 0) { tvLoadPart(a, na, t, 0, out, EL); return {out, EL, false}; }
+    if (point == 1) {
+        tvLoadPart(a, na, t, 0, out, EL);
+        for (int k = 1; k < 4; k++) {
+            tvLoadPart(a, na, t, k, tmp1, EL);
+            tvAddMag(out, out, tmp1, EL);
+        }
+        return {out, EL, false};
+    }
+    if (point == -1) {
+        tvLoadPart(a, na, t, 0, out, EL);
+        tvLoadPart(a, na, t, 2, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+        tvLoadPart(a, na, t, 1, tmp2, EL);
+        tvLoadPart(a, na, t, 3, tmp1, EL); tvAddMag(tmp2, tmp2, tmp1, EL);
+        int c = tvCmpMag(out, tmp2, EL);
+        if (c == 0) { tvZero(out, EL); return {out, EL, false}; }
+        if (c > 0) { tvSubMag(tmp1, out, tmp2, EL); std::memcpy(out, tmp1, EL * sizeof(u64)); return {out, EL, false}; }
+        tvSubMag(tmp1, tmp2, out, EL); std::memcpy(out, tmp1, EL * sizeof(u64));
+        return {out, EL, true};
+    }
+    if (point == 2) {
+        tvLoadPart(a, na, t, 0, out, EL);
+        tvLoadPart(a, na, t, 1, tmp1, EL);
+        TVal v{tmp1, EL, false}; (void)tvShl(v, 1, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+        tvLoadPart(a, na, t, 2, tmp1, EL);
+        v = TVal{tmp1, EL, false}; (void)tvShl(v, 2, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+        tvLoadPart(a, na, t, 3, tmp1, EL);
+        v = TVal{tmp1, EL, false}; (void)tvShl(v, 3, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+        return {out, EL, false};
+    }
+    if (point == -2) {
+        tvLoadPart(a, na, t, 0, out, EL);
+        tvLoadPart(a, na, t, 2, tmp1, EL);
+        TVal v{tmp1, EL, false}; (void)tvShl(v, 2, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+        tvLoadPart(a, na, t, 1, tmp2, EL);
+        v = TVal{tmp2, EL, false}; (void)tvShl(v, 1, tmp2, EL);
+        tvLoadPart(a, na, t, 3, tmp1, EL);
+        v = TVal{tmp1, EL, false}; (void)tvShl(v, 3, tmp1, EL);
+        tvAddMag(tmp2, tmp2, tmp1, EL);
+        int c = tvCmpMag(out, tmp2, EL);
+        if (c == 0) { tvZero(out, EL); return {out, EL, false}; }
+        if (c > 0) { tvSubMag(tmp1, out, tmp2, EL); std::memcpy(out, tmp1, EL * sizeof(u64)); return {out, EL, false}; }
+        tvSubMag(tmp1, tmp2, out, EL); std::memcpy(out, tmp1, EL * sizeof(u64));
+        return {out, EL, true};
+    }
+    // point == 3: a0 + 3*a1 + 9*a2 + 27*a3
+    tvLoadPart(a, na, t, 0, out, EL);
+    tvLoadPart(a, na, t, 1, tmp1, EL);
+    (void)tvMulU(TVal{tmp1, EL, false}, 3, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+    tvLoadPart(a, na, t, 2, tmp1, EL);
+    (void)tvMulU(TVal{tmp1, EL, false}, 9, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+    tvLoadPart(a, na, t, 3, tmp1, EL);
+    (void)tvMulU(TVal{tmp1, EL, false}, 27, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+    return {out, EL, false};
+}
+inline void tvEval4(const u64 *a, size_t na, size_t t, int point, u64 *out, size_t EL,
+                    u64 *tmp1, u64 *tmp2, bool &neg) {
+    TVal r = tvEval4Raw(a, na, t, point, out, EL, tmp1, tmp2);
+    neg = r.neg;
+}
+inline void toom4Interp(u64 **P, const bool *Pneg, size_t W, size_t t, size_t rlen, u64 *r, u64 *sc) {
+    u64 *e1 = sc; u64 *em1 = sc + W; u64 *S1 = sc + 2 * W; u64 *D1 = sc + 3 * W;
+    u64 *e2 = sc + 4 * W; u64 *em2 = sc + 5 * W; u64 *Q2 = sc + 6 * W; u64 *D2 = sc + 7 * W;
+    u64 *c4 = sc + 8 * W; u64 *c2 = sc + 9 * W; u64 *T = sc + 10 * W; u64 *e3 = sc + 11 * W;
+    u64 *c5 = sc + 12 * W; u64 *c3 = sc + 13 * W; u64 *c1 = sc + 14 * W;
+    u64 *ta = sc + 15 * W; u64 *tb = sc + 16 * W; u64 *tc = sc + 17 * W;
+    TVal p0{P[0], W, false}, p1{P[1], W, Pneg[1]}, pm1{P[2], W, Pneg[2]}, p2{P[3], W, Pneg[3]};
+    TVal pm2{P[4], W, Pneg[4]}, p3{P[5], W, Pneg[5]}, p6{P[6], W, false};
+    TVal e1v = tvSub(p1, p0, ta, W); e1v = tvSub(e1v, p6, e1, W);
+    TVal em1v = tvSub(pm1, p0, ta, W); em1v = tvSub(em1v, p6, em1, W);
+    TVal S1v = tvDivU(tvAdd(e1v, em1v, ta, W), 2, S1, W);
+    TVal D1v = tvDivU(tvSub(e1v, em1v, ta, W), 2, D1, W);
+    TVal c6x64 = tvMulU(p6, 64, tb, W);
+    TVal e2v = tvSub(p2, p0, ta, W); e2v = tvSub(e2v, c6x64, e2, W);
+    TVal em2v = tvSub(pm2, p0, ta, W); em2v = tvSub(em2v, c6x64, em2, W);
+    TVal Q2v = tvDivU(tvAdd(e2v, em2v, ta, W), 8, Q2, W);
+    TVal D2v = tvDivU(tvSub(e2v, em2v, ta, W), 4, D2, W);
+    TVal c4v = tvDivU(tvSub(Q2v, S1v, ta, W), 3, c4, W);
+    TVal c2v = tvSub(S1v, c4v, c2, W);
+    TVal Tv = tvDivU(tvSub(D2v, D1v, ta, W), 3, T, W);
+    TVal c6x729 = tvMulU(p6, 729, tc, W);
+    TVal e3v = tvSub(p3, p0, ta, W); e3v = tvSub(e3v, c6x729, e3, W);
+    TVal acc = e3v;
+    TVal u3 = tvMulU(D1v, 3, tb, W); acc = tvSub(acc, u3, ta, W);
+    TVal u9 = tvMulU(c2v, 9, tb, W); acc = tvSub(acc, u9, ta, W);
+    TVal u24 = tvMulU(Tv, 24, tb, W); acc = tvSub(acc, u24, ta, W);
+    TVal u81 = tvMulU(c4v, 81, tb, W); acc = tvSub(acc, u81, ta, W);
+    TVal c5v = tvDivU(acc, 120, c5, W);
+    TVal c3v = tvSub(Tv, tvMulU(c5v, 5, tb, W), c3, W);
+    TVal c1v = tvSub(D1v, tvAdd(c3v, c5v, tb, W), c1, W);
+    u64 *coef[7] = {P[0], c1, c2, c3, c4, c5, P[6]};
+    tvZero(r, rlen);
+    for (int k = 0; k < 7; k++) {
+        size_t off = (size_t)k * t;
+        if (off >= rlen) continue;
+        size_t cnt = W; if (off + cnt > rlen) cnt = rlen - off;
+        addInto(r + off, rlen - off, coef[k], cnt);
+    }
+}
+inline size_t toom4Need(size_t n, bool square, bool par) {
+    size_t t = (n + 3) / 4;
+    size_t EL = t + 4;
+    size_t W = 2 * EL + 4;
+    size_t child = (square ? sqrKaraNeed(EL) : mulKaraNeed(EL, EL)) + 16;
+    size_t evalB = square ? (9 * EL) : (16 * EL);
+    size_t childTotal = par ? (7 * child) : child;
+    return 7 * W + evalB + 19 * W + childTotal + 64;
+}
+struct Toom4ParCtx {
+    const u64 *ea[7], *eb[7];
+    u64 *P[7], *cs[7];
+    size_t EL;
+    bool square;
+};
+inline void toom4MulTask(int i, void *vp) {
+    Toom4ParCtx *c = (Toom4ParCtx *)vp;
+    mulKaraA(c->ea[i], c->EL, c->eb[i], c->EL, c->P[i], c->cs[i]);
+}
+inline void toom4SqrTask(int i, void *vp) {
+    Toom4ParCtx *c = (Toom4ParCtx *)vp;
+    sqrKaraA(c->ea[i], c->EL, c->P[i], c->cs[i]);
+}
+inline void toom4MulA(const u64 *a, size_t n, const u64 *b, u64 *r, u64 *sc) {
+    size_t t = (n + 3) / 4;
+    size_t EL = t + 4;
+    size_t W = 2 * EL + 4;
+    u64 *P[7];
+    for (int i = 0; i < 7; i++) { P[i] = sc; sc += W; tvZero(P[i], W); }
+    u64 *eabuf = sc; sc += 7 * EL;
+    u64 *ebbuf = sc; sc += 7 * EL;
+    u64 *t1 = sc; sc += EL;
+    u64 *t2 = sc; sc += EL;
+    u64 *save = sc;
+    bool par = !GJBIN_DISABLE_PAR && n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX;
+    size_t C = mulKaraNeed(EL, EL) + 16;
+    bool Pneg[7] = {false, false, false, false, false, false, false};
+    static const int pts[6] = {0, 1, -1, 2, -2, 3};
+    for (int i = 0; i < 6; i++) {
+        bool na_, nb_;
+        tvEval4(a, n, t, pts[i], eabuf + i * EL, EL, t1, t2, na_);
+        tvEval4(b, n, t, pts[i], ebbuf + i * EL, EL, t1, t2, nb_);
+        Pneg[i] = na_ ^ nb_;
+    }
+    tvLoadPart(a, n, t, 3, eabuf + 6 * EL, EL);
+    tvLoadPart(b, n, t, 3, ebbuf + 6 * EL, EL);
+    if (par) {
+        Toom4ParCtx c;
+        for (int i = 0; i < 7; i++) {
+            c.ea[i] = eabuf + i * EL; c.eb[i] = ebbuf + i * EL;
+            c.P[i] = P[i]; c.cs[i] = save + i * C;
+        }
+        c.EL = EL; c.square = false;
+        spinPool().run(7, toom4MulTask, &c);
+    } else {
+        for (int i = 0; i < 7; i++) mulKaraA(eabuf + i * EL, EL, ebbuf + i * EL, EL, P[i], save);
+    }
+    toom4Interp(P, Pneg, W, t, 2 * n, r, save);
+}
+inline void toom4SqrA(const u64 *a, size_t n, u64 *r, u64 *sc) {
+    size_t t = (n + 3) / 4;
+    size_t EL = t + 4;
+    size_t W = 2 * EL + 4;
+    u64 *P[7];
+    for (int i = 0; i < 7; i++) { P[i] = sc; sc += W; tvZero(P[i], W); }
+    u64 *eabuf = sc; sc += 7 * EL;
+    u64 *t1 = sc; sc += EL;
+    u64 *t2 = sc; sc += EL;
+    u64 *save = sc;
+    bool par = !GJBIN_DISABLE_PAR && n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX;
+    size_t C = sqrKaraNeed(EL) + 16;
+    bool Pneg[7] = {false, false, false, false, false, false, false};
+    static const int pts[6] = {0, 1, -1, 2, -2, 3};
+    for (int i = 0; i < 6; i++) {
+        bool neg_;
+        tvEval4(a, n, t, pts[i], eabuf + i * EL, EL, t1, t2, neg_);
+    }
+    tvLoadPart(a, n, t, 3, eabuf + 6 * EL, EL);
+    if (par) {
+        Toom4ParCtx c;
+        for (int i = 0; i < 7; i++) { c.ea[i] = eabuf + i * EL; c.P[i] = P[i]; c.cs[i] = save + i * C; }
+        c.EL = EL; c.square = true;
+        spinPool().run(7, toom4SqrTask, &c);
+    } else {
+        for (int i = 0; i < 7; i++) sqrKaraA(eabuf + i * EL, EL, P[i], save);
+    }
+    toom4Interp(P, Pneg, W, t, 2 * n, r, save);
+}
+
+inline bool toom3UnequalEligible(size_t na, size_t nb) {
+    if (na >= nb) return false;
+    if (na < GJBIN_TOOM_MUL_THRESH) return false;
+    if (nb <= na + (na >> 2)) return false;
+    if (nb > 2 * na) return false;
+    return true;
+}
+inline size_t toom3UnequalNeed(size_t na, size_t nb) {
+    size_t t = (nb + 2) / 3;
+    size_t EL = t + 2;
+    size_t W = 2 * EL + 4;
+    size_t child = mulKaraNeed(EL, EL) + 16;
+    bool par = !GJBIN_DISABLE_PAR && nb >= GJBIN_PAR_MIN;
+    return 13 * W + 4 * EL + (par ? 5 * child : child) + 64;
+}
+struct Toom3UneqCtx {
+    const u64 *ea[5], *eb[5];
+    u64 *P[5], *cs[5];
+    size_t EL;
+};
+inline void toom3UneqTask(int i, void *vp) {
+    Toom3UneqCtx *c = (Toom3UneqCtx *)vp;
+    mulKaraA(c->ea[i], c->EL, c->eb[i], c->EL, c->P[i], c->cs[i]);
+}
+inline void toom3MulUnequalA(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r, u64 *sc) {
+    size_t t = (nb + 2) / 3;
+    size_t EL = t + 2;
+    size_t W = 2 * EL + 4;
+    u64 *P[5];
+    for (int i = 0; i < 5; i++) { P[i] = sc; sc += W; tvZero(P[i], W); }
+    u64 *eabuf = sc; sc += 5 * EL;
+    u64 *ebbuf = sc; sc += 5 * EL;
+    u64 *t1 = sc; sc += EL;
+    u64 *t2 = sc; sc += EL;
+    u64 *save = sc;
+    bool par = !GJBIN_DISABLE_PAR && nb >= GJBIN_PAR_MIN;
+    size_t C = mulKaraNeed(EL, EL) + 16;
+    static const int pts[5] = {0, 1, -1, 2, 4};
+    bool pm1neg = false;
+    for (int i = 0; i < 5; i++) {
+        bool na_, nb_;
+        tvEval(a, na, t, pts[i], eabuf + i * EL, EL, t1, t2, na_);
+        tvEval(b, nb, t, pts[i], ebbuf + i * EL, EL, t1, t2, nb_);
+        if (pts[i] == -1) pm1neg = na_ ^ nb_;
+    }
+    if (par) {
+        Toom3UneqCtx c;
+        for (int i = 0; i < 5; i++) {
+            c.ea[i] = eabuf + i * EL; c.eb[i] = ebbuf + i * EL;
+            c.P[i] = P[i]; c.cs[i] = save + i * C;
+        }
+        c.EL = EL;
+        spinPool().run(5, toom3UneqTask, &c);
+    } else {
+        for (int i = 0; i < 5; i++) mulKaraA(eabuf + i * EL, EL, ebbuf + i * EL, EL, P[i], save);
+    }
+    toomInterp(P, pm1neg, W, t, na + nb, r, save);
+}
 inline void mulKaraA(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r, u64 *sc) {
     if (na > nb) { std::swap(a, b); std::swap(na, nb); }
     if (na <= GJBIN_KARA_THRESH) { mulRaw(a, na, b, nb, r); return; }
+    if (na == nb && na >= GJBIN_TOOM4_THRESH) { toom4MulA(a, na, b, r, sc); return; }
     if (na == nb && na >= GJBIN_TOOM_MUL_THRESH) { toom3MulA(a, na, b, r, sc); return; }
     if (na == nb) { karaEqA(a, b, na, r, sc); return; }
+    if (toom3UnequalEligible(na, nb)) { toom3MulUnequalA(a, na, b, nb, r, sc); return; }
     std::memset(r, 0, (na + nb) * sizeof(u64));
     u64 *tmp = sc;
     u64 *sub = tmp + na + nb + 2;
@@ -16548,6 +17185,7 @@ inline void sqrKaraParImpl(const u64 *a, size_t n, u64 *r, u64 *sc) {
 }
 inline void sqrKaraA(const u64 *a, size_t n, u64 *r, u64 *sc) {
     if (n <= GJBIN_SQR_KARA_THRESH) { sqrRaw(a, n, r); return; }
+    if (n >= GJBIN_TOOM4_THRESH) { toom4SqrA(a, n, r, sc); return; }
     if (!GJBIN_DISABLE_PAR && n >= GJBIN_KPAR_MIN && n <= GJBIN_KPAR_MAX) { sqrKaraParImpl(a, n, r, sc); return; }
     if (n >= GJBIN_TOOM_THRESH) { toom3SqrA(a, n, r, sc); return; }
     size_t h = n >> 1, t = n - h;
@@ -16575,6 +17213,10 @@ inline size_t mulKaraNeed(size_t na, size_t nb) {
     if (na > nb) std::swap(na, nb);
     if (na <= GJBIN_KARA_THRESH) return 0;
     if (na == nb) {
+        if (na >= GJBIN_TOOM4_THRESH) {
+            bool par = !GJBIN_DISABLE_PAR && na >= GJBIN_PAR_MIN && na <= GJBIN_PAR_MAX;
+            return toom4Need(na, false, par);
+        }
         if (na >= GJBIN_TOOM_MUL_THRESH) {
             size_t t = (na + 2) / 3, EL = t + 2, W = 2 * EL + 4;
             if (!GJBIN_DISABLE_PAR && na >= GJBIN_PAR_MIN && na <= GJBIN_PAR_MAX) {
@@ -16594,6 +17236,7 @@ inline size_t mulKaraNeed(size_t na, size_t nb) {
         if (m > GJBIN_KARA_THRESH) { size_t c2 = mulKaraNeed(m, m); if (c2 > cm) cm = c2; }
         return (2 * m + 2) + 2 * m + cm + 64;
     }
+    if (toom3UnequalEligible(na, nb)) return toom3UnequalNeed(na, nb);
     size_t need = (na + nb + 2) + mulKaraNeed(na, na);
     size_t rem = nb % na;
     if (rem) {
@@ -16604,6 +17247,10 @@ inline size_t mulKaraNeed(size_t na, size_t nb) {
 }
 inline size_t sqrKaraNeed(size_t n) {
     if (n <= GJBIN_SQR_KARA_THRESH) return 0;
+    if (n >= GJBIN_TOOM4_THRESH) {
+        bool par = !GJBIN_DISABLE_PAR && n >= GJBIN_PAR_MIN && n <= GJBIN_PAR_MAX;
+        return toom4Need(n, true, par);
+    }
     if (!GJBIN_DISABLE_PAR && n >= GJBIN_KPAR_MIN && n <= GJBIN_KPAR_MAX) {
         size_t h = n >> 1, t = n - h, m = t + 1;
         return (2 * m + 2) + m + 3 * (sqrKaraNeed(m) + 16) + 64;
@@ -16677,6 +17324,13 @@ inline void mulKara(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r) {
         u64 *sub = pr + 2 * nb;
         mulKaraA(ap, nb, b, nb, pr, sub);
         std::memcpy(r, pr, (na + nb) * sizeof(u64));
+        return;
+    }
+    if (toom3UnequalEligible(na, nb)) {
+        size_t need = toom3UnequalNeed(na, nb);
+        GjVec &sc = karaScratch();
+        if (sc.size() < need) sc.resize(need, 0);
+        toom3MulUnequalA(a, na, b, nb, r, sc.data());
         return;
     }
     if (!GJBIN_DISABLE_PAR && na >= 256 && nb > na + (na >> 2)) {
@@ -18745,7 +19399,7 @@ inline bool divVecApproxRaw(const u64 *ap, size_t na, const u64 *bp, size_t nb, 
     if (s && ((ap[na - 1] >> (64 - s)) != 0)) naN++;
     if (naN > 2 * n) return false;
     GjVec &buf = bzArenaVec();
-    size_t need = 4096 * n + 65536;
+    size_t need = 512 * n + 65536;
     if (buf.size() < need) buf.resize(need, 0);
     BzA ar; ar.base = buf.data(); ar.used = 0; ar.cap = buf.size();
     const u64 *bpn = bp;
@@ -20664,7 +21318,7 @@ inline BigInt egcdLehmerX(const BigInt &a, const BigInt &b, BigInt &xOut) {
 template<size_t CAP>
 inline BigInt gcdLehmerFixed(const BigInt &a, const BigInt &b) {
     using namespace leh;
-    FB<CAP> bs[4];
+    std::vector<FB<CAP>> bs(4);
     FB<CAP> *pX = &bs[0], *pY = &bs[1], *qX = &bs[2], *qY = &bs[3];
     fSetBig(*pX, a); fSetBig(*pY, b);
     if (fCmp(*pX, *pY) < 0) { FB<CAP>* t = pX; pX = pY; pY = t; }
@@ -20721,8 +21375,167 @@ inline BigInt gcdLehmerFixed(const BigInt &a, const BigInt &b) {
     }
     return fToBig(*pX);
 }
+
+// ---- Recursive half-GCD for large binary operands (subquadratic path) ----
+struct BinHMat { BigInt a, b, c, d; };
+inline BinHMat binHId() {
+    BinHMat M; M.a = BigInt(1ULL); M.b = BigInt(); M.c = BigInt(); M.d = BigInt(1ULL); return M;
+}
+inline bool binHIsId(const BinHMat &M) {
+    return M.b.isZero() && M.c.isZero() && M.a.isOne() && M.d.isOne();
+}
+inline size_t binBits(const BigInt &x) {
+    if (x.d.empty()) return 0;
+    return (x.d.size() - 1) * 64 + (64 - (size_t)clz64(x.d.back()));
+}
+inline BigInt binHighLimbs(const BigInt &x, size_t k) {
+    if (x.d.empty() || k >= x.d.size()) return BigInt();
+    BigInt r; r.d.assign(x.d.begin() + k, x.d.end()); r.neg = x.neg; r.norm(); return r;
+}
+inline BigInt binMulOpt(const BigInt &a, const BigInt &b) {
+    if (a.isZero() || b.isZero()) return BigInt();
+    if (a.d.size() == 1) { BigInt r = mulSmall(b, a.d[0]); r.neg = (a.neg != b.neg) && !r.isZero(); return r; }
+    if (b.d.size() == 1) { BigInt r = mulSmall(a, b.d[0]); r.neg = (a.neg != b.neg) && !r.isZero(); return r; }
+    return mul(a, b);
+}
+inline BigInt binHApplyR0(const BinHMat &M, const BigInt &x, const BigInt &y) {
+    if (binHIsId(M)) return x;
+    return add(binMulOpt(M.a, x), binMulOpt(M.b, y));
+}
+inline BigInt binHApplyR1(const BinHMat &M, const BigInt &x, const BigInt &y) {
+    if (binHIsId(M)) return y;
+    return add(binMulOpt(M.c, x), binMulOpt(M.d, y));
+}
+inline BinHMat binHStep(const BinHMat &M, const BigInt &q) {
+    BinHMat R;
+    R.a = M.c; R.b = M.d;
+    R.c = sub(M.a, binMulOpt(q, M.c));
+    R.d = sub(M.b, binMulOpt(q, M.d));
+    return R;
+}
+inline BinHMat binHMul(const BinHMat &X, const BinHMat &Y) {
+    if (binHIsId(X)) return Y;
+    if (binHIsId(Y)) return X;
+    BinHMat Z;
+    Z.a = add(binMulOpt(X.a, Y.a), binMulOpt(X.b, Y.c));
+    Z.b = add(binMulOpt(X.a, Y.b), binMulOpt(X.b, Y.d));
+    Z.c = add(binMulOpt(X.c, Y.a), binMulOpt(X.d, Y.c));
+    Z.d = add(binMulOpt(X.c, Y.b), binMulOpt(X.d, Y.d));
+    return Z;
+}
+inline u128 binTop128(const BigInt &v, size_t shBits) {
+    size_t wi = shBits >> 6; unsigned so = (unsigned)(shBits & 63);
+    u64 a0 = wi < v.d.size() ? v.d[wi] : 0;
+    u64 a1 = wi + 1 < v.d.size() ? v.d[wi + 1] : 0;
+    u64 a2 = wi + 2 < v.d.size() ? v.d[wi + 2] : 0;
+    u64 lo, hi;
+    if (so == 0) { lo = a0; hi = a1; }
+    else {
+        lo = (a0 >> so) | (a1 << (64 - so));
+        hi = (a1 >> so) | (a2 << (64 - so));
+    }
+    return ((u128)hi << 64) | lo;
+}
+inline bool binSubMulPos(const BigInt &x, u64 c1, const BigInt &y, u64 c2, BigInt &out) {
+    BigInt A = mulSmall(x, c1), B = mulSmall(y, c2);
+    BigInt r = sub(A, B);
+    if (r.neg) return false;
+    out = std::move(r); return true;
+}
+inline BinHMat binHalfGcdBase(const BigInt &a, const BigInt &b, int target) {
+    BinHMat M = binHId();
+    BigInt x = a, y = b;
+    while (!y.isZero() && (int)y.d.size() > target) {
+        bool batched = false;
+        size_t bx = binBits(x), by = binBits(y);
+        if (x.d.size() == y.d.size() && bx >= 128 && by + 64 >= bx) {
+            size_t sh = bx - 128;
+            u128 Xh = binTop128(x, sh), Yh = binTop128(y, sh);
+            leh::HMat hm{1, 0, 0, 1};
+            if (hgcd2_leh((u64)(Xh >> 64), (u64)Xh, (u64)(Yh >> 64), (u64)Yh, hm)) {
+                u64 a00 = (u64)hm.m00, a01 = (u64)(-hm.m01), a10 = (u64)(-hm.m10), a11 = (u64)hm.m11;
+                BigInt nx, ny;
+                if (binSubMulPos(x, a00, y, a01, nx) && binSubMulPos(y, a11, x, a10, ny)) {
+                    if ((nx.isZero() || ny.isZero() || ny.d.size() < y.d.size()) &&
+                        (nx.isZero() || ny.isZero() || cmpAbs(nx, ny) >= 0)) {
+                        BinHMat T;
+                        T.a = sub(mulSmall(M.a, a00), mulSmall(M.c, a01));
+                        T.b = sub(mulSmall(M.b, a00), mulSmall(M.d, a01));
+                        T.c = sub(mulSmall(M.c, a11), mulSmall(M.a, a10));
+                        T.d = sub(mulSmall(M.d, a11), mulSmall(M.b, a10));
+                        M = std::move(T); x = std::move(nx); y = std::move(ny);
+                        batched = true;
+                    }
+                }
+            }
+        }
+        if (!batched) {
+            BigInt aa = x.neg ? BigInt() : x, bb = y.neg ? BigInt() : y;
+            if (aa.isZero() && bb.isZero()) break;
+            BigInt q, r;
+            if (bb.isZero()) break;
+            divmod(aa, bb, q, r);
+            M = binHStep(M, q);
+            x = std::move(y); y = std::move(r);
+        }
+    }
+    return M;
+}
+inline BinHMat binHalfGcdT(const BigInt &a, const BigInt &b, int target, int dep = 0) {
+    if (b.isZero() || (int)b.d.size() <= target) return binHId();
+    if (dep > 200) return binHId();
+    int n = (int)a.d.size();
+    if (n <= 64) return binHalfGcdBase(a, b, target);
+    int sh = n / 2;
+    BigInt a1 = binHighLimbs(a, (size_t)sh), b1 = binHighLimbs(b, (size_t)sh);
+    BinHMat R = binHalfGcdT(a1, b1, (int)a1.d.size() / 2 + 4, dep + 1);
+    BigInt c = binHApplyR0(R, a, b), d = binHApplyR1(R, a, b);
+    if (c.neg) c.neg = false;
+    if (d.neg) d.neg = false;
+    if (d.isZero() || (int)d.d.size() <= target) return R;
+    BigInt q, r;
+    divmod(c, d, q, r);
+    R = binHStep(R, q);
+    c = std::move(d); d = std::move(r);
+    if (d.isZero() || (int)d.d.size() <= target) return R;
+    int k = 2 * target - (int)c.d.size();
+    if (k < 0) k = 0;
+    BinHMat S = binHalfGcdT(binHighLimbs(c, (size_t)k), binHighLimbs(d, (size_t)k), target - k + 4, dep + 1);
+    return binHMul(S, R);
+}
+inline BigInt gcdHalf(const BigInt &aIn, const BigInt &bIn) {
+    BigInt a = absVal(aIn), b = absVal(bIn);
+    if (a.isZero()) return b;
+    if (b.isZero()) return a;
+    if (cmpAbs(a, b) < 0) std::swap(a, b);
+    while (!b.isZero()) {
+        if (a.d.size() <= 1080 && b.d.size() <= 1080) return gcdLehmerFixed<1100>(a, b);
+        if (b.d.size() <= 1080) {
+            BigInt q, r; divmod(a, b, q, r);
+            if (r.isZero()) return b;
+            a = std::move(b); b = std::move(r); continue;
+        }
+        BinHMat M = binHalfGcdT(a, b, (int)a.d.size() / 2 + 4);
+        BigInt na = binHApplyR0(M, a, b), nb = binHApplyR1(M, a, b);
+        if (na.neg || nb.neg) { // safety: plain step
+            BigInt q, r; divmod(a, b, q, r); a = std::move(b); b = std::move(r); continue;
+        }
+        if (nb.isZero()) return absVal(na);
+        if (cmpAbs(na, nb) < 0) std::swap(na, nb);
+        if (nb.d.size() >= b.d.size()) {
+            BigInt q, r; divmod(na, nb, q, r); a = std::move(nb); b = std::move(r);
+        } else { a = std::move(na); b = std::move(nb); }
+    }
+    return a;
+}
 inline BigInt gcdLehmer(const BigInt &a, const BigInt &b) {
-    if (a.d.size() <= 1096 && b.d.size() <= 1096) return gcdLehmerFixed<1100>(a, b);
+    size_t mx = a.d.size() > b.d.size() ? a.d.size() : b.d.size();
+    if (mx <= 1096) return gcdLehmerFixed<1100>(a, b);
+    if (mx <= 2190) return gcdLehmerFixed<2200>(a, b);
+    if (mx <= 4380) return gcdLehmerFixed<4400>(a, b);
+    if (mx <= 8760) return gcdLehmerFixed<8800>(a, b);
+    if (mx <= 15000) return gcdLehmerFixed<17600>(a, b);
+    if (std::getenv("GJBIN_GCD_OLD") == nullptr) return gcdHalf(a, b);
     using namespace leh;
     SNum X, Y;
     setFromBig(X, a); setFromBig(Y, b);
@@ -20839,31 +21652,38 @@ inline bool modInverse(const BigInt &a, const BigInt &m, BigInt &inv) {
     if (a.neg || cmpAbs(a, m) >= 0) { amStorage = modPos(a, m); ap = &amStorage; }
     if (ap->isZero()) return false;
     if (m.d.size() >= 3) {
-        BigInt dummy;
+        BigInt dummy, cand;
         size_t kmx = ap->d.size() > m.d.size() ? ap->d.size() : m.d.size();
         BigInt g;
-        if (kmx <= 18) g = leh::egcdLehmerFixed<false, 24>(*ap, m, inv, dummy);
-        else if (kmx <= 34) g = leh::egcdLehmerFixed<false, 40>(*ap, m, inv, dummy);
-        else if (kmx <= 54) g = leh::egcdLehmerFixed<false, 60>(*ap, m, inv, dummy);
-        else if (kmx <= 58) g = leh::egcdLehmerFixed<false, 72>(*ap, m, inv, dummy);
-        else g = egcdLehmerT<false>(*ap, m, inv, dummy);
+        if (kmx <= 18) g = leh::egcdLehmerFixed<false, 24>(*ap, m, cand, dummy);
+        else if (kmx <= 34) g = leh::egcdLehmerFixed<false, 40>(*ap, m, cand, dummy);
+        else if (kmx <= 54) g = leh::egcdLehmerFixed<false, 60>(*ap, m, cand, dummy);
+        else if (kmx <= 58) g = leh::egcdLehmerFixed<false, 72>(*ap, m, cand, dummy);
+        else g = egcdLehmerT<false>(*ap, m, cand, dummy);
         if (!g.isOne()) return false;
-        if (!inv.neg && cmpAbs(inv, m) < 0) return true;
-        if (inv.neg && cmpAbs(inv, m) < 0) {
-            BigInt t = add(m, inv);
-            inv.d.swap(t.d); inv.neg = t.neg;
-            return true;
+        if (!cand.neg && cmpAbs(cand, m) < 0) { inv.d.swap(cand.d); inv.neg = cand.neg; return true; }
+        if (cand.neg && cmpAbs(cand, m) < 0) {
+            BigInt t = add(m, cand);
+            cand.d.swap(t.d); cand.neg = t.neg;
+        } else {
+            BigInt t = modPos(cand, m);
+            cand.d.swap(t.d); cand.neg = t.neg;
         }
-        BigInt t = modPos(inv, m);
-        inv.d.swap(t.d); inv.neg = t.neg;
+        inv.d.swap(cand.d); inv.neg = cand.neg;
         return true;
     }
-    if (m.isOdd()) return invOdd(*ap, m, inv);
+    if (m.isOdd()) {
+        BigInt cand;
+        if (!invOdd(*ap, m, cand)) return false;
+        inv.d.swap(cand.d); inv.neg = cand.neg;
+        return true;
+    }
     // even modulus: general egcd fallback
     BigInt x, y;
     BigInt g = egcd(a, m, x, y);
     if (!g.isOne()) return false;
-    inv = modPos(x, m);
+    BigInt cand = modPos(x, m);
+    inv.d.swap(cand.d); inv.neg = cand.neg;
     return true;
 }
 
@@ -27176,6 +27996,7 @@ inline void montMulCIOS(const MontCtx &ctx, const u64 *a, const u64 *b, u64 *out
     u64 extra = t[N];
     bool ge = (extra != 0);
     if (!ge) {
+        ge = true;
         for (int i = N - 1; i >= 0; i--) {
             if (t[i] != mod[i]) { ge = t[i] > mod[i]; break; }
         }
@@ -27256,6 +28077,7 @@ inline void montSqr16(const MontCtx &ctx, const u64 *a, u64 *out) {
     u64 extra = prod[2 * N];
     bool ge = (extra != 0);
     if (!ge) {
+        ge = true;
         for (int i = N - 1; i >= 0; i--) {
             if (prod[N + i] != mod[i]) { ge = prod[N + i] > mod[i]; break; }
         }
@@ -27335,6 +28157,7 @@ inline void montSqr16b(const MontCtx &ctx, const u64 *a, u64 *out) {
     u64 extra = p[2 * N];
     bool ge = (extra != 0);
     if (!ge) {
+        ge = true;
         for (int i = N - 1; i >= 0; i--) {
             if (p[N + i] != mod[i]) { ge = p[N + i] > mod[i]; break; }
         }
@@ -27412,6 +28235,7 @@ inline void montMulRaw(const MontCtx &ctx, const u64 *a, const u64 *b, u64 *out,
     u64 extra = tmp[2 * n];
     bool ge = (extra != 0);
     if (!ge) {
+        ge = true;
         for (int i = n - 1; i >= 0; i--) {
             if (tmp[n + i] != mod[i]) { ge = tmp[n + i] > mod[i]; break; }
         }
@@ -27505,6 +28329,7 @@ inline void montSqr16sos(const MontCtx &ctx, const u64 *a, u64 *out) {
     u64 extra = t[2 * N];
     bool ge = (extra != 0);
     if (!ge) {
+        ge = true;
         for (int i = N - 1; i >= 0; i--) {
             if (r[i] != mod[i]) { ge = r[i] > mod[i]; break; }
         }

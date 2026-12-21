@@ -1,0 +1,11 @@
+module Param;
+
+fn poly(x: bigint) -> bigint {
+  let xx: bigint = x * x;
+  let xxx: bigint = xx * x;
+  return xxx + xx + x + 1;
+}
+
+fn main(x: bigint, y: bigint) -> bigint {
+  return poly(x) + poly(y);
+}

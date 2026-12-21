@@ -21,6 +21,7 @@
 | `par/` | 任务图调度、并行 Karatsuba/NTT 及 IR 适配层源码与测试（GJ-PAR）。 |
 | `gen/` | 将固定参数的 NTT 展开为 GJ-IR 的生成器与测试（GJ-GEN；当前实现支持 `n=2/4/8`）。 |
 | `v10/` | GJ-DSL、GJB 容器、`gjc_v10` 驱动、测试、示例 `.gj` 与打包脚本（GJ v1.0）。DSL 目前只支持不带分支/循环/递归/输入/除法的直线子集。 |
+| `p4/` | GJ-DSL P4 运行期与 x86-64 直线 JIT 原型：支持运行期 bigint 参数、函数调用、可重复执行与 Auto/Jit/Interp 模式，含 CLI、测试、示例和 CLI 测试脚本。不含控制流/递归；JIT 未在非 x86-64 平台验证。 |
 | `LICENSE` | MIT 许可证。 |
 
 各模块目录只放了源码、测试、示例和少量规格文档，编译产物、备份、日志和临时结果没有放进仓库。
@@ -63,9 +64,10 @@ all basic checks passed (15 checks)
 
 ## 目前验证到什么程度
 
-- 本次更新对仓库内的 `dashu_bin.h`（1,004,556 字节）重新用 g++ 16.2（C++11，`-O2`）编译并运行了 `examples/quickstart.cpp` 和 `tests/test_basic.cpp`，均通过。
+- 本次更新对仓库内的 `dashu_bin.h`（1,036,030 字节）重新用 g++ 16.2（C++11，`-O2`）编译并运行了 `examples/quickstart.cpp` 和 `tests/test_basic.cpp`，均通过。
+- `p4/gj_p4_test.cpp` 在 g++ 16.2（C++17，`-O2`）下编译运行通过，输出为 `P4 runtime tests: checks=214 fails=0`；本次没有复跑 `p4/gj_p4_cli_test.ps1` 和 `gjr_p4.cpp` 的性能基准。
 - `dashu_bin_cuda.cu` 之前只用 CUDA 13.4 的 `nvcc -c ... -arch=sm_120` 编译成目标文件成功；尚未做链接和 GPU 运行验证，因此 GPU 路径是否可用没有确认。
-- `asm/`、`port/`、`isa/`、`jit/`、`ir/`、`hal/`、`par/`、`gen/`、`v10/` 是开发阶段整理的源码快照。各目录的开发自测和基准记录存在，但本次更新没有逐项重新编译或复跑，因此不在这里给出统一的“已全部通过”结论。
+- `asm/`、`port/`、`isa/`、`jit/`、`ir/`、`hal/`、`par/`、`gen/`、`v10/`、`p4/` 是开发阶段整理的源码快照。除上面单独写明的 `p4/gj_p4_test.cpp` 外，本次更新没有逐项重新编译或复跑，因此不在这里给出统一的“已全部通过”结论。
 - 本次更新没有做整体性能对比；仓库不提供“全面超过某库”之类的性能结论。部分模块文档中的数字只是开发阶段特定平台、特定规模下的记录。
 - `dashu_bin.h` 中部分中文注释存在历史编码混杂（乱码），源码未改写，不影响本次编译运行。
 

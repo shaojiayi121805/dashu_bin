@@ -22,6 +22,12 @@
 
 namespace gjdsl {
 
+// Recursion guards for untrusted source.  The parser guard bounds recursive
+// descent (parentheses/unary/call nesting); the AST guard bounds the depth
+// later traversed recursively by the checker, lowerer and interpreter.
+inline constexpr int kMaxExprNesting = 2048;
+inline constexpr int kMaxAstDepth = 1024;
+
 enum class Stage : int {
     Parse = 2,
     Type = 3,
@@ -342,6 +348,14 @@ private:
         return lhs;
     }
     ExprPtr parseUnary() {
+        struct NestGuard {
+            int &depth;
+            explicit NestGuard(int &d) : depth(d) { ++depth; }
+            ~NestGuard() { --depth; }
+        } guard(exprNest_);
+        if (exprNest_ > kMaxExprNesting)
+            err(peek(), "expression nesting depth limit exceeded (max " +
+                            std::to_string(kMaxExprNesting) + ")");
         if (peek().kind == TokKind::Punct && peek().text == "-") {
             const Token t = next();
             ExprPtr e = std::make_shared<Expr>();
@@ -396,6 +410,7 @@ private:
 
     const std::vector<Token> &toks_;
     size_t idx_ = 0;
+    int exprNest_ = 0;
 };
 
 inline Program parseProgram(const std::string &src) {
@@ -408,7 +423,8 @@ inline Program parseProgram(const std::string &src) {
 // ---------------------------------------------------------------------------
 class Checker {
 public:
-    explicit Checker(const Program &p) : prog_(p) {}
+    explicit Checker(const Program &p, bool allowMainParams = false)
+        : prog_(p), allowMainParams_(allowMainParams) {}
 
     void run() {
         if (prog_.module.empty())
@@ -428,7 +444,7 @@ public:
         if (mit == funcs_.end())
             throw DslError(Stage::Type, prog_.moduleLoc.line, prog_.moduleLoc.col,
                            "missing entry function 'main'");
-        if (!mit->second->params.empty())
+        if (!mit->second->params.empty() && !allowMainParams_)
             throw DslError(Stage::Type, mit->second->loc.line, mit->second->loc.col,
                            "entry function 'main' must take 0 parameters");
         for (const auto &f : prog_.funcs) checkFunction(f);
@@ -460,8 +476,10 @@ private:
                 if (!env.insert(st.name).second)
                     throw DslError(Stage::Type, st.nameLoc.line, st.nameLoc.col,
                                    "duplicate variable '" + st.name + "' in function '" + f.name + "'");
+                validateAstDepth(*st.expr);
                 checkExpr(*st.expr, env, f.name);
             } else {
+                validateAstDepth(*st.expr);
                 checkExpr(*st.expr, env, f.name);
                 seenReturn = true;
             }
@@ -469,6 +487,22 @@ private:
         if (!seenReturn)
             throw DslError(Stage::Type, f.loc.line, f.loc.col,
                            "function '" + f.name + "' must end with return");
+    }
+
+    static void validateAstDepth(const Expr &root) {
+        struct Node { const Expr *e; int depth; };
+        std::vector<Node> st;
+        st.push_back({&root, 1});
+        while (!st.empty()) {
+            Node cur = st.back();
+            st.pop_back();
+            if (cur.depth > kMaxAstDepth)
+                throw DslError(Stage::Type, cur.e->loc.line, cur.e->loc.col,
+                               "expression AST depth limit exceeded (max " +
+                                   std::to_string(kMaxAstDepth) + ")");
+            for (const auto &a : cur.e->args)
+                if (a) st.push_back({a.get(), cur.depth + 1});
+        }
     }
 
     void checkExpr(const Expr &e, const std::set<std::string> &env, const std::string &caller) {
@@ -545,11 +579,14 @@ private:
     }
 
     const Program &prog_;
+    bool allowMainParams_ = false;
     std::map<std::string, const Func *> funcs_;
     std::map<std::string, std::vector<std::pair<std::string, Loc> > > edges_;
 };
 
-inline void checkProgram(const Program &p) { Checker(p).run(); }
+inline void checkProgram(const Program &p, bool allowMainParams = false) {
+    Checker(p, allowMainParams).run();
+}
 
 // ---------------------------------------------------------------------------
 // Lowering: GJ-DSL -> GJ-IR (single-block @main, calls inlined)
