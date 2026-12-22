@@ -49,12 +49,15 @@ namespace detail {
 
 enum FlatKind : uint8_t {
     F_CONST = 1, F_MOV = 2, F_ADD = 3, F_SUB = 4,
-    F_MUL = 5, F_NEG = 6, F_POWMOD = 7
+    F_MUL = 5, F_NEG = 6, F_POWMOD = 7,
+    F_ADDI = 8, F_SUBI = 9, F_MULI = 10, F_MULADD = 11
 };
 
 struct FlatOp {
     uint8_t op = 0;
     uint16_t dst = 0, a = 0, b = 0, c = 0;
+    uint64_t imm = 0;
+    uint64_t imm2 = 0;
 };
 
 struct FlatProgram {
@@ -107,7 +110,7 @@ inline void rt_add(JitCtx *c, uint64_t p) noexcept {
         uint16_t dst = (uint16_t)(p & 0xffffu);
         uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
         uint16_t b = (uint16_t)((p >> 32) & 0xffffu);
-        r[dst] = gjbin::add(r[a], r[b]);
+        gjbin::addTo(r[dst], r[a], r[b]);
     } catch (const std::exception &e) { rt_fail(c, e.what()); }
       catch (...) { rt_fail(c, "unknown exception"); }
 }
@@ -118,7 +121,7 @@ inline void rt_sub(JitCtx *c, uint64_t p) noexcept {
         uint16_t dst = (uint16_t)(p & 0xffffu);
         uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
         uint16_t b = (uint16_t)((p >> 32) & 0xffffu);
-        r[dst] = gjbin::sub(r[a], r[b]);
+        gjbin::subTo(r[dst], r[a], r[b]);
     } catch (const std::exception &e) { rt_fail(c, e.what()); }
       catch (...) { rt_fail(c, "unknown exception"); }
 }
@@ -129,7 +132,7 @@ inline void rt_mul(JitCtx *c, uint64_t p) noexcept {
         uint16_t dst = (uint16_t)(p & 0xffffu);
         uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
         uint16_t b = (uint16_t)((p >> 32) & 0xffffu);
-        r[dst] = gjbin::mul(r[a], r[b]);
+        gjbin::mulTo(r[dst], r[a], r[b]);
     } catch (const std::exception &e) { rt_fail(c, e.what()); }
       catch (...) { rt_fail(c, "unknown exception"); }
 }
@@ -139,9 +142,42 @@ inline void rt_neg(JitCtx *c, uint64_t p) noexcept {
         std::vector<BigInt> &r = *c->regs;
         uint16_t dst = (uint16_t)(p & 0xffffu);
         uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
-        r[dst] = gjbin::negate(r[a]);
+        gjbin::negTo(r[dst], r[a]);
     } catch (const std::exception &e) { rt_fail(c, e.what()); }
       catch (...) { rt_fail(c, "unknown exception"); }
+}
+inline void rt_setSmall(BigInt &o, uint64_t v) {
+    if (v == 0) { o.d.clear(); o.neg = false; return; }
+    if (o.d.size() == 1) o.d[0] = v;
+    else { o.d.clear(); o.d.push_back(v); }
+    o.neg = false;
+}
+inline void rt_muliaddSlow(JitCtx *c, uint64_t p, uint64_t mul, uint64_t add) noexcept {
+    try {
+        std::vector<BigInt> &r = *c->regs;
+        uint16_t dst = (uint16_t)(p & 0xffffu);
+        uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
+        BigInt t = gjbin::mulSmall(r[a], mul);
+        t = gjbin::addSmall(t, add);
+        r[dst] = std::move(t);
+    } catch (const std::exception &e) { rt_fail(c, e.what()); }
+      catch (...) { rt_fail(c, "unknown exception"); }
+}
+inline void rt_muliadd(JitCtx *c, uint64_t p, uint64_t mul, uint64_t add) noexcept {
+    if (c->failed) return;
+    std::vector<BigInt> &r = *c->regs;
+    uint16_t dst = (uint16_t)(p & 0xffffu);
+    uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
+    const BigInt &x = r[a];
+    if (!x.neg && x.d.size() <= 1) {
+        uint64_t xv = x.d.empty() ? 0ULL : x.d[0];
+        unsigned __int128 v = (unsigned __int128)xv * mul + add;
+        if ((v >> 64) == 0) {
+            rt_setSmall(r[dst], (uint64_t)v);
+            return;
+        }
+    }
+    rt_muliaddSlow(c, p, mul, add);
 }
 inline void rt_powmod(JitCtx *c, uint64_t p) noexcept {
     if (c->failed) return;
@@ -152,6 +188,53 @@ inline void rt_powmod(JitCtx *c, uint64_t p) noexcept {
         uint16_t b = (uint16_t)((p >> 32) & 0xffffu);
         uint16_t m = (uint16_t)((p >> 48) & 0xffffu);
         r[dst] = gjbin::powMod(r[a], r[b], r[m]);
+    } catch (const std::exception &e) { rt_fail(c, e.what()); }
+      catch (...) { rt_fail(c, "unknown exception"); }
+}
+inline void rt_addi(JitCtx *c, uint64_t p, uint64_t imm) noexcept {
+    if (c->failed) return;
+    try {
+        std::vector<BigInt> &r = *c->regs;
+        uint16_t dst = (uint16_t)(p & 0xffffu);
+        uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
+        const BigInt &x = r[a];
+        if (!x.neg && x.d.size() <= 1) {
+            uint64_t xv = x.d.empty() ? 0ULL : x.d[0];
+            if (xv <= ~0ULL - imm) {
+                rt_setSmall(r[dst], xv + imm);
+                return;
+            }
+        }
+        gjbin::addSmallTo(r[dst], r[a], imm);
+    } catch (const std::exception &e) { rt_fail(c, e.what()); }
+      catch (...) { rt_fail(c, "unknown exception"); }
+}
+inline void rt_subi(JitCtx *c, uint64_t p, uint64_t imm) noexcept {
+    if (c->failed) return;
+    try {
+        std::vector<BigInt> &r = *c->regs;
+        uint16_t dst = (uint16_t)(p & 0xffffu);
+        uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
+        gjbin::subSmallTo(r[dst], r[a], imm);
+    } catch (const std::exception &e) { rt_fail(c, e.what()); }
+      catch (...) { rt_fail(c, "unknown exception"); }
+}
+inline void rt_muli(JitCtx *c, uint64_t p, uint64_t imm) noexcept {
+    if (c->failed) return;
+    try {
+        std::vector<BigInt> &r = *c->regs;
+        uint16_t dst = (uint16_t)(p & 0xffffu);
+        uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
+        const BigInt &x = r[a];
+        if (!x.neg && x.d.size() <= 1) {
+            uint64_t xv = x.d.empty() ? 0ULL : x.d[0];
+            unsigned __int128 v = (unsigned __int128)xv * imm;
+            if ((v >> 64) == 0) {
+                rt_setSmall(r[dst], (uint64_t)v);
+                return;
+            }
+        }
+        gjbin::mulSmallTo(r[dst], r[a], imm);
     } catch (const std::exception &e) { rt_fail(c, e.what()); }
       catch (...) { rt_fail(c, "unknown exception"); }
 }
@@ -301,6 +384,132 @@ private:
     bool regErr_ = false;
 };
 
+// Straight-line peephole: propagate small constant literals into immediate
+// helpers, fold constant-only arithmetic, then drop dead literal loads.
+inline void optimizeFlat(FlatProgram &fp) {
+    const size_t n = fp.ops.size();
+    std::vector<BigInt> cval(fp.nregs);
+    std::vector<uint8_t> isc(fp.nregs, 0);
+    auto fitU64 = [](const BigInt &v, uint64_t &out) -> bool {
+        if (v.neg || v.d.size() > 1) return false;
+        out = v.d.empty() ? 0ULL : v.d[0];
+        return true;
+    };
+    for (size_t i = 0; i < n; i++) {
+        FlatOp &op = fp.ops[i];
+        uint16_t dst = op.dst;
+        bool hasDst = dst < isc.size();
+        auto clearDst = [&]() { if (hasDst) isc[dst] = 0; };
+        if (op.op == F_CONST) {
+            if (op.a < fp.consts.size() && hasDst) {
+                cval[dst] = fp.consts[op.a];
+                isc[dst] = 1;
+            }
+            continue;
+        }
+        if (op.op == F_MOV) {
+            if (op.a < isc.size() && isc[op.a] && hasDst) {
+                cval[dst] = cval[op.a];
+                isc[dst] = 1;
+            } else clearDst();
+            continue;
+        }
+        if (op.op == F_ADD || op.op == F_SUB || op.op == F_MUL) {
+            bool ca = op.a < isc.size() && isc[op.a];
+            bool cb = op.b < isc.size() && isc[op.b];
+            uint8_t kind = op.op;
+            if (ca && cb) {
+                BigInt v;
+                try {
+                    if (kind == F_ADD) v = gjbin::add(cval[op.a], cval[op.b]);
+                    else if (kind == F_SUB) v = gjbin::sub(cval[op.a], cval[op.b]);
+                    else v = gjbin::mul(cval[op.a], cval[op.b]);
+                } catch (...) { clearDst(); continue; }
+                if (fp.consts.size() < 65535 && hasDst) {
+                    fp.consts.push_back(v);
+                    uint16_t ci = (uint16_t)(fp.consts.size() - 1);
+                    op.op = F_CONST; op.a = ci; op.b = 0; op.c = 0; op.imm = 0;
+                    cval[dst] = v; isc[dst] = 1;
+                } else clearDst();
+                continue;
+            }
+            uint64_t imm = 0;
+            if ((kind == F_ADD || kind == F_MUL) && ca && !cb && fitU64(cval[op.a], imm)) {
+                op.op = (kind == F_ADD) ? F_ADDI : F_MULI;
+                op.a = op.b; op.b = 0; op.imm = imm;
+                clearDst();
+                continue;
+            }
+            if ((kind == F_ADD || kind == F_MUL) && cb && fitU64(cval[op.b], imm)) {
+                op.op = (kind == F_ADD) ? F_ADDI : F_MULI;
+                op.b = 0; op.imm = imm;
+                clearDst();
+                continue;
+            }
+            if (kind == F_SUB && cb && fitU64(cval[op.b], imm)) {
+                op.op = F_SUBI;
+                op.b = 0; op.imm = imm;
+                clearDst();
+                continue;
+            }
+            clearDst();
+            continue;
+        }
+        clearDst();
+    }
+    // Drop literal loads / moves whose result is never read.
+    std::vector<uint8_t> used(fp.nregs, 0);
+    if (fp.retReg < used.size()) used[fp.retReg] = 1;
+    for (const FlatOp &op : fp.ops) {
+        if (op.op == F_CONST) continue;
+        if (op.op == F_MOV || op.op == F_NEG || op.op == F_ADDI ||
+            op.op == F_SUBI || op.op == F_MULI) {
+            if (op.a < used.size()) used[op.a] = 1;
+            continue;
+        }
+        if (op.a < used.size()) used[op.a] = 1;
+        if (op.b < used.size()) used[op.b] = 1;
+        if (op.c < used.size()) used[op.c] = 1;
+    }
+    std::vector<FlatOp> keep;
+    keep.reserve(fp.ops.size());
+    for (const FlatOp &op : fp.ops) {
+        if ((op.op == F_CONST || op.op == F_MOV) &&
+            (op.dst >= used.size() || !used[op.dst])) continue;
+        keep.push_back(op);
+    }
+    fp.ops.swap(keep);
+    // Fuse (tmp = a * imm) followed by (dst = tmp + imm2) when tmp is dead
+    // after that single use: one helper call instead of two.
+    std::vector<uint32_t> uses2(fp.nregs, 0);
+    if (fp.retReg < uses2.size()) uses2[fp.retReg]++;
+    for (const FlatOp &op : fp.ops) {
+        if (op.op == F_CONST) continue;
+        if (op.a < uses2.size()) uses2[op.a]++;
+        if (op.b < uses2.size()) uses2[op.b]++;
+        if (op.c < uses2.size()) uses2[op.c]++;
+    }
+    std::vector<FlatOp> fused;
+    fused.reserve(fp.ops.size());
+    for (size_t i = 0; i < fp.ops.size();) {
+        if (i + 1 < fp.ops.size() && fp.ops[i].op == F_MULI &&
+            fp.ops[i + 1].op == F_ADDI && fp.ops[i + 1].a == fp.ops[i].dst &&
+            fp.ops[i].dst != fp.ops[i + 1].dst && fp.ops[i].dst < uses2.size() &&
+            uses2[fp.ops[i].dst] == 1) {
+            FlatOp f = fp.ops[i];
+            f.op = F_MULADD;
+            f.dst = fp.ops[i + 1].dst;
+            f.imm2 = fp.ops[i + 1].imm;
+            fused.push_back(f);
+            i += 2;
+            continue;
+        }
+        fused.push_back(fp.ops[i]);
+        i++;
+    }
+    fp.ops.swap(fused);
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
 inline bool emitNative(const FlatProgram &fp, gjjit::ExecMem &mem, void *&fnOut,
                        size_t &codeBytes, std::string &err) {
@@ -314,6 +523,7 @@ inline bool emitNative(const FlatProgram &fp, gjjit::ExecMem &mem, void *&fnOut,
     for (size_t i = 0; i < fp.ops.size(); i++) {
         const FlatOp &op = fp.ops[i];
         void *helper = nullptr;
+        bool hasImm = false, hasImm2 = false;
         switch (op.op) {
             case F_CONST: helper = (void *)&rt_const; break;
             case F_MOV: helper = (void *)&rt_mov; break;
@@ -322,10 +532,16 @@ inline bool emitNative(const FlatProgram &fp, gjjit::ExecMem &mem, void *&fnOut,
             case F_MUL: helper = (void *)&rt_mul; break;
             case F_NEG: helper = (void *)&rt_neg; break;
             case F_POWMOD: helper = (void *)&rt_powmod; break;
+            case F_ADDI: helper = (void *)&rt_addi; hasImm = true; break;
+            case F_SUBI: helper = (void *)&rt_subi; hasImm = true; break;
+            case F_MULI: helper = (void *)&rt_muli; hasImm = true; break;
+            case F_MULADD: helper = (void *)&rt_muliadd; hasImm = true; hasImm2 = true; break;
             default: err = "unknown flat op"; return false;
         }
         c.mov_rr64(argReg(0), R12);
         c.mov_ri64(argReg(1), packOp(op.dst, op.a, op.b, op.c));
+        if (hasImm) c.mov_ri64(argReg(2), op.imm);
+        if (hasImm2) c.mov_ri64(argReg(3), op.imm2);
         c.mov_ri64(RAX, (uint64_t)(uintptr_t)helper);
         c.emit8(0xFF);
         c.emit8(0xD0); // call rax
@@ -379,6 +595,10 @@ public:
         prog_ = gjdsl::Program();
         funcs_.clear();
         compiled_.clear();
+        scratch_.clear();
+        lastFuncName_.clear();
+        lastFunc_ = nullptr;
+        lastCompiled_ = nullptr;
         src_ = src;
         try {
             prog_ = gjdsl::parseProgram(src);
@@ -422,12 +642,21 @@ public:
     RunResult call(const std::string &funcName, const std::vector<BigInt> &args,
                    const RunOptions &opt = RunOptions()) {
         RunResult rr;
-        auto fit = funcs_.find(funcName);
-        if (fit == funcs_.end()) {
-            rr.error = "unknown function '" + funcName + "'";
-            return rr;
+        const gjdsl::Func *fp = nullptr;
+        if (lastFunc_ && funcName == lastFuncName_) {
+            fp = lastFunc_;
+        } else {
+            auto fit = funcs_.find(funcName);
+            if (fit == funcs_.end()) {
+                rr.error = "unknown function '" + funcName + "'";
+                return rr;
+            }
+            fp = fit->second;
+            lastFuncName_ = funcName;
+            lastFunc_ = fp;
+            lastCompiled_ = nullptr;
         }
-        const gjdsl::Func &f = *fit->second;
+        const gjdsl::Func &f = *fp;
         if (args.size() != f.params.size()) {
             std::ostringstream o;
             o << "function '" << funcName << "' expects " << f.params.size()
@@ -439,9 +668,12 @@ public:
             rr.error = "too many arguments (max " + std::to_string(kMaxParams) + ")";
             return rr;
         }
-        Compiled *c = nullptr;
-        std::string perr;
-        if (!getCompiled(f, c, perr)) { rr.error = perr; return rr; }
+        Compiled *c = lastCompiled_;
+        if (!c) {
+            std::string perr;
+            if (!getCompiled(f, c, perr)) { rr.error = perr; return rr; }
+            lastCompiled_ = c;
+        }
         if (args.size() > (size_t)c->flat.nregs) {
             rr.error = "argument register overflow (max " + std::to_string(c->flat.nregs) + ")";
             return rr;
@@ -458,13 +690,22 @@ public:
             if (ensureJit(*c, opt.forceCompileFail, jerr)) {
 #if defined(__x86_64__) || defined(_M_X64)
                 try {
-                    std::vector<BigInt> regs(c->flat.nregs);
+                    if (c->flat.ops.size() == 1 && c->flat.ops[0].op == detail::F_CONST &&
+                        c->flat.ops[0].dst == c->flat.retReg && c->flat.ops[0].a < c->flat.consts.size()) {
+                        rr.ok = true;
+                        rr.usedJit = true;
+                        rr.value = c->flat.consts[c->flat.ops[0].a];
+                        rr.codeBytes = c->codeBytes;
+                        return rr;
+                    }
+                    if (scratch_.size() < c->flat.nregs) scratch_.resize(c->flat.nregs);
+                    std::vector<BigInt> &regs = scratch_;
                     for (size_t i = 0; i < args.size(); i++) regs[i] = args[i];
                     detail::JitCtx ctx;
                     ctx.regs = &regs;
                     ctx.consts = &c->flat.consts;
                     ctx.failed = 0;
-                    std::memset(ctx.error, 0, sizeof(ctx.error));
+                    ctx.error[0] = 0;
                     typedef uint64_t (*JitFn)(detail::JitCtx *);
                     JitFn fn = (JitFn)c->fn;
                     uint64_t ret = fn(&ctx);
@@ -477,7 +718,7 @@ public:
                     if (ret >= regs.size()) { rr.error = "JIT returned invalid register"; return rr; }
                     rr.ok = true;
                     rr.usedJit = true;
-                    rr.value = regs[(size_t)ret];
+                    rr.value = std::move(regs[(size_t)ret]);
                     rr.codeBytes = c->codeBytes;
                     return rr;
                 } catch (const std::exception &e) {
@@ -526,6 +767,7 @@ private:
         std::unique_ptr<Compiled> c(new Compiled());
         detail::FlatLowerer low(prog_, funcs_, c->flat, err);
         if (!low.lower(f)) return false;
+        detail::optimizeFlat(c->flat);
         out = c.get();
         compiled_[f.name] = std::move(c);
         return true;
@@ -634,6 +876,10 @@ private:
     gjdsl::Program prog_;
     std::map<std::string, const gjdsl::Func *> funcs_;
     std::map<std::string, std::unique_ptr<Compiled> > compiled_;
+    std::vector<BigInt> scratch_;
+    std::string lastFuncName_;
+    const gjdsl::Func *lastFunc_ = nullptr;
+    Compiled *lastCompiled_ = nullptr;
 };
 
 } // namespace gjrt

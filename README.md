@@ -64,8 +64,8 @@ all basic checks passed (15 checks)
 
 ## 目前验证到什么程度
 
-- 本次更新对仓库内的 `dashu_bin.h`（1,036,030 字节）重新用 g++ 16.2（C++11，`-O2`）编译并运行了 `examples/quickstart.cpp` 和 `tests/test_basic.cpp`，均通过。
-- `p4/gj_p4_test.cpp` 在 g++ 16.2（C++17，`-O2`）下编译运行通过，输出为 `P4 runtime tests: checks=214 fails=0`；本次没有复跑 `p4/gj_p4_cli_test.ps1` 和 `gjr_p4.cpp` 的性能基准。
+- 本次更新对仓库内的 `dashu_bin.h`（1,053,381 字节）重新用 g++ 16.2（C++11，`-O2`）编译并运行了 `examples/quickstart.cpp` 和 `tests/test_basic.cpp`，均通过。
+- `p4/gj_dsl_runtime.h` 已同步到最新版本。`p4/gj_p4_test.cpp` 在 g++ 16.2（C++17，`-O2`）下编译运行通过，输出为 `P4 runtime tests: checks=214 fails=0`；重新编译的 `gjr_p4.cpp` 运行 `p4/gj_p4_cli_test.ps1`，输出为 `P4 CLI tests: checks=42 fails=0`。本次没有复跑 `gjr_p4.cpp` 的性能基准。
 - `dashu_bin_cuda.cu` 之前只用 CUDA 13.4 的 `nvcc -c ... -arch=sm_120` 编译成目标文件成功；尚未做链接和 GPU 运行验证，因此 GPU 路径是否可用没有确认。
 - `asm/`、`port/`、`isa/`、`jit/`、`ir/`、`hal/`、`par/`、`gen/`、`v10/`、`p4/` 是开发阶段整理的源码快照。除上面单独写明的 `p4/gj_p4_test.cpp` 外，本次更新没有逐项重新编译或复跑，因此不在这里给出统一的“已全部通过”结论。
 - 本次更新没有做整体性能对比；仓库不提供“全面超过某库”之类的性能结论。部分模块文档中的数字只是开发阶段特定平台、特定规模下的记录。

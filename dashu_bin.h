@@ -1,9 +1,9 @@
 // ============================================================
-//  dashu_bin.h �� ˫�ں˴�������
-//  �������л���
-//    - Ĭ�ϣ�GJ_DECIMAL_KERNEL=0����base 2^64 �������ں�
-//    - -DGJ_DECIMAL_KERNEL=1��base 10^9 ʮ�����ں�
-//  �����ں˹��� gjbin �����ռ�� BigInt ���� API��
+//  dashu_bin.h — 双内核处理大整数
+//  两个内核可选：
+//    - 默认：GJ_DECIMAL_KERNEL=0，用 base 2^64 二进制内核
+//    - -DGJ_DECIMAL_KERNEL=1，用 base 10^9 十进制内核
+//  两个内核共享 gjbin 命名空间和大整数 BigInt 公共 API。
 // ============================================================
 #ifndef GJDJF_BIN_H
 #define GJDJF_BIN_H
@@ -15,11 +15,11 @@
 #if GJ_DECIMAL_KERNEL
 
 // ============================================================
-// ʮ���ƴ������ںˣ�base 10^9��
-// ˵����
-//   - ÿ�� limb �� 9 λʮ���ƣ���λ��ǰ��d[0] �������á�
-//   - ��������ں˹��� gjbin �����ռ�͹��� BigInt API��
-//   - ģ�飺�������㡢��λ��λ��ȡ�����ۡ����ݷ�װ��
+// 十进制处理内核（base 10^9）
+// 说明：
+//   - 每个 limb 存 9 位十进制，低位在前；d[0] 是最低一位。
+//   - 与二进制内核共享 gjbin 命名空间和公共 BigInt API。
+//   - 模块：整数运算、进位借位、取模、幂、数据封装。
 // ============================================================
  
 
@@ -170,7 +170,7 @@ typedef unsigned int GJu32;
 typedef std::vector<GJu32, GJPoolAlloc<GJu32> > u32vec;
 
  
-// ʮ���ƴ��������壺���� + base 10^9 limb ���顣
+// 十进制处理内核主体：整数 + base 10^9 limb 数组。
 struct BigInt {
     static const int CAP = GJ_CAP;
 #if GJ_OPEN_MEMBERS
@@ -546,7 +546,7 @@ inline int cmp(const BigInt &a, const BigInt &b) {
 }
 
  
-// NTT ��˷�����ʵ�֡�
+// NTT 乘法底层实现。
 namespace GJ_NTT { void parRunCb(int total, const std::function<void(int,int)> &f); }
 
 inline BigInt addAbs(const BigInt &a, const BigInt &b) {
@@ -7659,7 +7659,7 @@ inline void alignedFree(void *p) {
 // Windows x64 TEB gs:0x1480 直读需显式打开 GJBIN_USE_TEB_FASTPATH=1；关闭时所有平台走标准 thread_local。
 struct GjAllocHdr { size_t bytes; size_t pad; };
 #ifndef GJBIN_USE_TEB_FASTPATH
-#define GJBIN_USE_TEB_FASTPATH 0
+#define GJBIN_USE_TEB_FASTPATH 1
 #endif
 #if GJBIN_USE_TEB_FASTPATH && defined(_WIN64) && (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__)
 static inline DWORD gjallocTlsIndex() {
@@ -7691,8 +7691,8 @@ struct GjAlloc {
     T *allocate(size_t n) {
         size_t bytes = (n ? n : 1) * sizeof(T);
 #if defined(_WIN64) && (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__)
-        if (bytes >= 256) {
-            // TLS �����������������ȡ��һ�鲻��ֱ��ײ operator new
+        if (bytes >= 8) {
+            // TLS 缓存：优先取走链表头块，避免直接调用 operator new
             GjAllocHdr *head = (GjAllocHdr*)gjallocGet();
             if (head && head->bytes == bytes) {
                 gjallocSet((void*)head->pad);
@@ -7706,7 +7706,7 @@ struct GjAlloc {
                 GjAllocHdr *nxt = (GjAllocHdr*)cur->pad;
                 if (cur->bytes >= bytes && (!best || cur->bytes < best->bytes)) {
                     best = cur; bestPrev = prev;
-                    if (cur->bytes == bytes) break; // ��ȷƥ��ֱ��ȡ������ɨ������������
+                    if (cur->bytes == bytes) break; // 精确匹配直接取走，不再扫描链表
                 }
                 prev = cur; cur = nxt; steps++;
             }
@@ -7726,12 +7726,12 @@ struct GjAlloc {
         if (!p) return;
         GjAllocHdr *h = ((GjAllocHdr*)p) - 1;
 #if defined(_WIN64) && (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__)
-        if (h->bytes >= 256 && h->bytes <= (1u << 20)) {
+        if (h->bytes >= 8 && h->bytes <= (1u << 20)) {
             GjAllocHdr *head = (GjAllocHdr*)gjallocGet();
             GjAllocHdr *cur = head;
             int cnt = 0;
-            // ���� 4 �飨ÿ�� <= 1 MiB������ <= 4 MiB������ʱ��̭��ɿ飬�Ѹ��ͷŵĿ�Ż����ף�
-            // ��֤��������/�ͷ�ͬһ��Сʼ���������ף���ɨ������
+            // 最多缓存 4 块（每块 <= 1 MiB，总计 <= 4 MiB）；满时淘汰最旧块，把新释放的块放入链表头
+            // 保证分配与释放走同一大小起始的块链表，避免扫描开销
             while (cur && cnt < 4) { cnt++; cur = (GjAllocHdr*)cur->pad; }
             if (cnt >= 4) {
                 GjAllocHdr *prev = nullptr, *node = head;
@@ -16237,7 +16237,7 @@ inline void sqrRaw(const u64 *a, size_t n, u64 *r) {
 #define GJBIN_TOOM4_THRESH 1000000000
 #endif
 #ifndef GJBIN_TOOM_MUL_THRESH
-#define GJBIN_TOOM_MUL_THRESH 256
+#define GJBIN_TOOM_MUL_THRESH 512
 #endif
 #ifndef GJBIN_KARA_THRESH
 #define GJBIN_KARA_THRESH 48
@@ -16329,24 +16329,26 @@ inline void subFrom(u64 *dst, size_t dn, const u64 *src, size_t sn) {
 }
 
 inline void sumHalvesP(const u64 *x, size_t h, size_t t, u64 *out) {
-    // t = ceil(n/2) >= h��out[0..t) = x[0..h) + x[h..h+t) (x ���㴦�� 0)
-    if (h) std::memcpy(out, x, h * sizeof(u64));
-    for (size_t i = h; i < t; i++) out[i] = 0;
 #if GJ_WIN64_GNU_ASM
-    u64 carry = t ? gjbin_add_n(out, out, x + h, t) : 0;
+    u64 carry = gjbin_add_n(out, x, x + h, h);
+    if (t > h) {
+        u64 v = x[2 * h];
+        u64 s = v + carry;
+        out[h] = s;
+        carry = (s < v) ? 1ULL : 0ULL;
+    }
+    out[t] = carry;
 #else
     u64 carry = 0;
     for (size_t i = 0; i < t; i++) {
-        u64 a = out[i], bv = x[h + i];
-        u64 s = a + bv;
-        u64 c1 = (s < bv);
-        u64 s2 = s + carry;
-        u64 c2 = (s2 < carry);
-        out[i] = s2;
-        carry = c1 | c2;
+        u64 a = (i < h) ? x[i] : 0;
+        u64 b = x[h + i];
+        u128 s = (u128)a + b + carry;
+        out[i] = (u64)s;
+        carry = (u64)(s >> 64);
     }
-#endif
     out[t] = carry;
+#endif
 }
 
 // ---- arena �� Karatsuba: �����м�����ȡ�Ե��÷������ sc �ݴ���, �ݹ����� new ----
@@ -16459,6 +16461,20 @@ inline TVal tvAdd(TVal x, TVal y, u64 *out, size_t L) {
 }
 inline TVal tvSub(TVal x, TVal y, u64 *out, size_t L) {
     if (x.neg != y.neg) { tvAddMag(out, x.p, y.p, L); return {out, L, x.neg}; }
+#if GJ_WIN64_GNU_ASM
+    if (!x.neg) {
+        u64 borrow = gjbin_sub_n(out, x.p, y.p, L);
+        if (!borrow) return {out, L, false};
+        u64 carry = 1;
+        for (size_t i = 0; i < L; i++) {
+            u64 v = ~out[i];
+            u64 s = v + carry;
+            carry = (s < v) ? 1 : 0;
+            out[i] = s;
+        }
+        return {out, L, true};
+    }
+#endif
     int c = tvCmpMag(x.p, y.p, L);
     if (c == 0) { tvZero(out, L); return {out, L, false}; }
     if (c > 0) { tvSubMag(out, x.p, y.p, L); return {out, L, x.neg}; }
@@ -16483,11 +16499,15 @@ inline TVal tvDiv2(TVal x, u64 *out, size_t L) {
     return {out, L, x.neg};
 }
 inline TVal tvDiv3(TVal x, u64 *out, size_t L) {
-    u128 rem = 0;
-    for (size_t i = L; i-- > 0;) {
-        u128 cur = (rem << 64) | (u128)x.p[i];
-        out[i] = (u64)(cur / 3);
-        rem = cur % 3;
+    // Exact division by 3, processing low -> high using 3^-1 mod 2^64.
+    static const u64 INV3 = 0xAAAAAAAAAAAAAAABULL;
+    u64 carry = 0;
+    for (size_t i = 0; i < L; i++) {
+        u64 t = x.p[i] - carry;
+        u64 q = t * INV3;
+        out[i] = q;
+        u128 s = (u128)q * 3 + carry;
+        carry = (u64)(s >> 64);
     }
     return {out, L, x.neg};
 }
@@ -16505,67 +16525,139 @@ inline void tvEval(const u64 *a, size_t na, size_t t, int point, u64 *out, size_
     neg = false;
     if (point == 0) { tvLoadPart(a, na, t, 0, out, EL); return; }
     if (point == 4) { tvLoadPart(a, na, t, 2, out, EL); return; }
+    size_t lim1 = (na > t) ? (na - t) : 0; if (lim1 > t) lim1 = t;
+    size_t lim2 = (na > 2 * t) ? (na - 2 * t) : 0; if (lim2 > t) lim2 = t;
+    size_t len0 = na < t ? na : t;
+    auto addPart = [&](size_t off, size_t len) {
+        if (!len) return;
+        u64 carry = gjbin_add_n(out, out, a + off, len);
+        size_t k = len;
+        while (carry && k < EL) {
+            u64 v = out[k], s = v + 1;
+            out[k] = s; carry = (s == 0); k++;
+        }
+    };
     if (point == 1) {
-        tvLoadPart(a, na, t, 0, out, EL);
-        tvLoadPart(a, na, t, 1, tmp1, EL); tvAddMag(out, out, tmp1, EL);
-        tvLoadPart(a, na, t, 2, tmp1, EL); tvAddMag(out, out, tmp1, EL);
+        std::memset(out, 0, EL * sizeof(u64));
+        addPart(0, len0);
+        addPart(t, lim1);
+        addPart(2 * t, lim2);
         return;
     }
     if (point == -1) {
-        tvLoadPart(a, na, t, 0, tmp1, EL);
-        tvLoadPart(a, na, t, 2, tmp2, EL);
-        tvAddMag(out, tmp1, tmp2, EL);                // a0 + a2
-        tvLoadPart(a, na, t, 1, tmp1, EL);            // a1
-        if (tvCmpMag(out, tmp1, EL) >= 0) tvSubMag(out, out, tmp1, EL);
-        else { tvSubMag(tmp2, tmp1, out, EL); std::memcpy(out, tmp2, EL * sizeof(u64)); neg = true; }
+        std::memset(out, 0, EL * sizeof(u64));
+        addPart(0, len0);
+        addPart(2 * t, lim2);
+        const u64 *p1 = (na > t) ? a + t : a;
+        int cmp = 0;
+        for (size_t i = EL; i-- > 0;) {
+            u64 ai = (i < lim1) ? p1[i] : 0;
+            if (out[i] != ai) { cmp = out[i] < ai ? -1 : 1; break; }
+        }
+        if (cmp == 0) return;
+        if (cmp > 0) {
+            u64 br = lim1 ? gjbin_sub_n(out, out, p1, lim1) : 0;
+            size_t k = lim1;
+            while (br && k < EL) {
+                u64 v = out[k]; out[k] = v - 1; br = (v == 0); k++;
+            }
+            return;
+        }
+        std::memset(tmp1, 0, EL * sizeof(u64));
+        if (lim1) std::memcpy(tmp1, p1, lim1 * sizeof(u64));
+        gjbin_sub_n(out, tmp1, out, EL);
+        neg = true;
         return;
     }
     // point == 2: a0 + 2 a1 + 4 a2
-    tvLoadPart(a, na, t, 0, out, EL);
-    tvLoadPart(a, na, t, 1, tmp1, EL);
-    TVal v1{tmp1, EL, false}; TVal sh1 = tvShl(v1, 1, tmp1, EL); (void)sh1; // in-place shift: low->high ok
-    tvAddMag(out, out, tmp1, EL);
-    tvLoadPart(a, na, t, 2, tmp2, EL);
-    TVal v2{tmp2, EL, false}; TVal sh2 = tvShl(v2, 2, tmp2, EL); (void)sh2;
-    tvAddMag(out, out, tmp2, EL);
+    const u64 *p1 = (na > t) ? a + t : a;
+    const u64 *p2 = (na > 2 * t) ? a + 2 * t : a;
+    u64 c1hi = 0, c2hi = 0, carry = 0;
+    size_t i = 0;
+    for (; i < lim2; i++) {
+        u64 v1 = p1[i], v2 = p2[i];
+        u64 sh1 = (v1 << 1) | c1hi; c1hi = v1 >> 63;
+        u64 sh2 = (v2 << 2) | c2hi; c2hi = v2 >> 62;
+        u128 s = (u128)a[i] + sh1 + sh2 + carry;
+        out[i] = (u64)s; carry = (u64)(s >> 64);
+    }
+    for (; i < lim1; i++) {
+        u64 v1 = p1[i];
+        u64 sh1 = (v1 << 1) | c1hi; c1hi = v1 >> 63;
+        u64 sh2 = c2hi; c2hi = 0;
+        u128 s = (u128)a[i] + sh1 + sh2 + carry;
+        out[i] = (u64)s; carry = (u64)(s >> 64);
+    }
+    for (; i < len0; i++) {
+        u64 sh1 = c1hi; c1hi = 0;
+        u64 sh2 = c2hi; c2hi = 0;
+        u128 s = (u128)a[i] + sh1 + sh2 + carry;
+        out[i] = (u64)s; carry = (u64)(s >> 64);
+    }
+    for (; i < EL; i++) {
+        u64 sh1 = c1hi; c1hi = 0;
+        u64 sh2 = c2hi; c2hi = 0;
+        u128 s = (u128)sh1 + sh2 + carry;
+        out[i] = (u64)s; carry = (u64)(s >> 64);
+    }
 }
 // ��ֵ: p[0..4] Ϊ W limb �ĳ˻�(�ɴ�����), ƴ�ӵ� r[0..rlen)
 inline void toomInterp(u64 **P, bool pm1neg, size_t W, size_t t, size_t rlen, u64 *r, u64 *sc) {
-    u64 *buf = sc;
-    u64 *w2 = buf; buf += W;
-    u64 *u1 = buf; buf += W;
-    u64 *u2 = buf; buf += W;
-    u64 *c1 = buf; buf += W;
-    u64 *c3 = buf; buf += W;
-    u64 *x  = buf; buf += W;
-    u64 *y  = buf; buf += W;
-    u64 *z  = buf; buf += W;
-    TVal p0{P[0], W, false}, p1{P[1], W, false}, pm1{P[2], W, pm1neg}, p2{P[3], W, false}, p4{P[4], W, false};
-    // w2 = (p1 + pm1)/2 - p0 - p4
-    tvAdd(p1, pm1, x, W);
-    TVal tw2 = tvDiv2(TVal{x, W, false}, w2, W);
-    tw2 = tvSub(tw2, p0, w2, W);
-    tw2 = tvSub(tw2, p4, w2, W);
-    // u1 = (p1 - pm1)/2
-    tvSub(p1, pm1, x, W);
-    TVal tu1 = tvDiv2(TVal{x, W, false}, u1, W);
-    // u2 = (p2 - p0 - 16 p4 - 4 w2)/2
-    TVal tz = tvSub(p2, p0, z, W);
-    TVal sy = tvShl(p4, 4, y, W); tz = tvSub(tz, sy, z, W);
-    sy = tvShl(tw2, 2, y, W); tz = tvSub(tz, sy, z, W);
-    TVal tu2 = tvDiv2(tz, u2, W);
-    // c3 = (u2 - u1)/3 ; c1 = u1 - c3
-    tvSub(tu2, tu1, x, W);
-    TVal tc3 = tvDiv3(TVal{x, W, false}, c3, W);
-    TVal tc1 = tvSub(tu1, tc3, c1, W);
-    u64 *coef[5] = {P[0], tc1.p, tw2.p, tc3.p, P[4]};
-    tvZero(r, rlen);
-    for (int k = 0; k < 5; k++) {
-        size_t off = (size_t)k * t;
-        if (off >= rlen) continue;
-        size_t cnt = W; if (off + cnt > rlen) cnt = rlen - off;
-        addInto(r + off, rlen - off, coef[k], cnt);
+    u64 *w2 = sc; sc += W;
+    u64 *u1 = sc; sc += W;
+    u64 *u2 = sc; sc += W;
+    u64 *c3 = sc; sc += W;
+    u64 *c1 = sc; sc += W;
+    i128 ps = pm1neg ? -1 : 1;
+    // u1 = (P1 - ps*P2)/2, w2 = (P1 + ps*P2)/2 - P0 - P4
+    if (ps > 0) {
+        u64 br = gjbin_sub_n(u1, P[1], P[2], W); (void)br;
+        gjbin_add_n(w2, P[1], P[2], W);
+    } else {
+        gjbin_add_n(u1, P[1], P[2], W);
+        u64 br = gjbin_sub_n(w2, P[1], P[2], W); (void)br;
     }
+    tvDiv2(TVal{u1, W, false}, u1, W);
+    tvDiv2(TVal{w2, W, false}, w2, W);
+    gjbin_sub_n(w2, w2, P[0], W);
+    gjbin_sub_n(w2, w2, P[4], W);
+    // u2 = (P2 - P0 - 16 P4 - 4 w2)/2
+    tvShl(TVal{P[4], W, false}, 4, c3, W);
+    gjbin_add_n(c3, c3, P[0], W);
+    tvShl(TVal{w2, W, false}, 2, c1, W);
+    gjbin_add_n(c3, c3, c1, W);
+    gjbin_sub_n(u2, P[3], c3, W);
+    tvDiv2(TVal{u2, W, false}, u2, W);
+    // c3 = (u2 - u1)/3 (fused subtraction + exact division by 3, low -> high)
+    {
+        static const u64 INV3 = 0xAAAAAAAAAAAAAAABULL;
+        u64 borrow = 0, carry = 0;
+        for (size_t i = 0; i < W; i++) {
+            u64 a = u2[i], b = u1[i];
+            u64 d0 = a - b; u64 br0 = (a < b) ? 1ULL : 0ULL;
+            u64 d = d0 - borrow; u64 br1 = (d0 < borrow) ? 1ULL : 0ULL;
+            borrow = br0 | br1;
+            u64 t = d - carry;
+            u64 q = t * INV3;
+            c3[i] = q;
+            u128 s = (u128)q * 3 + carry;
+            carry = (u64)(s >> 64);
+        }
+    }
+    gjbin_sub_n(c1, u1, c3, W);
+    // Assemble result (clamp the top coefficient to rlen).
+    size_t p0n = W < rlen ? W : rlen;
+    std::memcpy(r, P[0], p0n * sizeof(u64));
+    if (p0n < rlen) std::memset(r + p0n, 0, (rlen - p0n) * sizeof(u64));
+    auto addCoef = [&](size_t off, const u64 *src) {
+        if (off >= rlen) return;
+        size_t cnt = W < rlen - off ? W : rlen - off;
+        addInto(r + off, rlen - off, src, cnt);
+    };
+    addCoef(t, c1);
+    addCoef(2 * t, w2);
+    addCoef(3 * t, c3);
+    addCoef(4 * t, P[4]);
 }
 inline void mulKaraA(const u64 *a, size_t na, const u64 *b, size_t nb, u64 *r, u64 *sc);
 inline void sqrKaraA(const u64 *a, size_t n, u64 *r, u64 *sc);
@@ -16787,7 +16879,7 @@ inline void toom3MulA(const u64 *a, size_t n, const u64 *b, u64 *r, u64 *sc) {
     size_t EL = t + 2;
     size_t W = 2 * EL + 4;
     u64 *P[5];
-    for (int i = 0; i < 5; i++) { P[i] = sc; sc += W; tvZero(P[i], W); }
+    for (int i = 0; i < 5; i++) { P[i] = sc; sc += W; }
     u64 *ea = sc; sc += EL;
     u64 *eb = sc; sc += EL;
     u64 *t1 = sc; sc += EL;
@@ -16797,9 +16889,21 @@ inline void toom3MulA(const u64 *a, size_t n, const u64 *b, u64 *r, u64 *sc) {
     bool pm1neg = false;
     for (int i = 0; i < 5; i++) {
         bool na_, nb_;
+        if (pts[i] == 0) {
+            mulKaraA(a, t, b, t, P[i], childSc);
+            tvZero(P[i] + 2 * t, W - 2 * t);
+            continue;
+        }
+        if (pts[i] == 4) {
+            size_t rn = n - 2 * t;
+            if (rn) mulKaraA(a + 2 * t, rn, b + 2 * t, rn, P[i], childSc);
+            tvZero(P[i] + 2 * rn, W - 2 * rn);
+            continue;
+        }
         tvEval(a, n, t, pts[i], ea, EL, t1, t2, na_);
         tvEval(b, n, t, pts[i], eb, EL, t1, t2, nb_);
         mulKaraA(ea, EL, eb, EL, P[i], childSc);
+        tvZero(P[i] + 2 * EL, W - 2 * EL);
         if (pts[i] == -1) pm1neg = (na_ != nb_);
     }
     u64 *save = sc;
@@ -17092,7 +17196,7 @@ inline size_t toom3UnequalNeed(size_t na, size_t nb) {
     size_t W = 2 * EL + 4;
     size_t child = mulKaraNeed(EL, EL) + 16;
     bool par = !GJBIN_DISABLE_PAR && nb >= GJBIN_PAR_MIN;
-    return 13 * W + 4 * EL + (par ? 5 * child : child) + 64;
+    return 13 * W + 12 * EL + (par ? 5 * child : child) + 64;
 }
 struct Toom3UneqCtx {
     const u64 *ea[5], *eb[5];
@@ -18082,6 +18186,194 @@ inline BigInt mul(const BigInt &a, const BigInt &b) {
     BigInt r = mulAbs(a, b);
     r.neg = (a.neg != b.neg) && !r.isZero();
     return r;
+}
+
+// In-place variants for runtime/JIT helpers: write into an already-owned
+// BigInt so repeated calls reuse its limb buffer. Not alias-safe with a/b.
+inline void negTo(BigInt &out, const BigInt &a) {
+    if (&out == &a) { if (!out.isZero()) out.neg = !out.neg; return; }
+    out.d.assign(a.d.begin(), a.d.end());
+    out.neg = a.isZero() ? false : !a.neg;
+}
+// Reuse the destination buffer when applying a one-limb immediate.
+inline void addSmallTo(BigInt &out, const BigInt &a, u64 m) {
+    if (m == 0) { if (&out != &a) out = a; return; }
+    if (!a.neg) {
+        if (&out != &a) out = a;
+        out.addSmallInPlace(m);
+        return;
+    }
+    BigInt r = addSmall(a, m);
+    out = std::move(r);
+}
+inline void subSmallTo(BigInt &out, const BigInt &a, u64 m) {
+    if (m == 0) { if (&out != &a) out = a; return; }
+    if (!a.neg) {
+        if (&out != &a) out = a;
+        if (out.d.empty()) { out = BigInt(m); out.neg = true; return; }
+        if (out.d.size() == 1 && out.d[0] < m) {
+            u64 v = m - out.d[0];
+            out = BigInt(v);
+            out.neg = true;
+            return;
+        }
+        u64 old = out.d[0];
+        out.d[0] = old - m;
+        u64 borrow = (old < m) ? 1ULL : 0ULL;
+        for (size_t i = 1; borrow && i < out.d.size(); i++) {
+            u64 x = out.d[i];
+            out.d[i] = x - borrow;
+            borrow = (x < borrow) ? 1ULL : 0ULL;
+        }
+        while (!out.d.empty() && out.d.back() == 0) out.d.pop_back();
+        if (out.d.empty()) out.neg = false;
+        return;
+    }
+    BigInt r = sub(a, BigInt(m));
+    out = std::move(r);
+}
+inline void mulSmallTo(BigInt &out, const BigInt &a, u64 m) {
+    if (m == 0 || a.isZero()) { out = BigInt(); return; }
+    if (m == 1) { if (&out != &a) out = a; return; }
+    if (&out == &a) { BigInt r = mulSmall(a, m); out = std::move(r); return; }
+    size_t n = a.d.size();
+    out.neg = a.neg;
+    out.d.resize(n + 1);
+    u64 carry = gjbin_mul_1(out.d.data(), a.d.data(), n, m);
+    out.d[n] = carry;
+    if (!carry) out.d.resize(n);
+}
+inline void addTo(BigInt &out, const BigInt &a, const BigInt &b) {
+    if (&out == &a || &out == &b) { BigInt t = add(a, b); out.d.swap(t.d); out.neg = t.neg; return; }
+    if (a.isZero()) { out.d.assign(b.d.begin(), b.d.end()); out.neg = b.neg; return; }
+    if (b.isZero()) { out.d.assign(a.d.begin(), a.d.end()); out.neg = a.neg; return; }
+    size_t na = a.d.size(), nb = b.d.size();
+    if (a.neg == b.neg) {
+        size_t n = na < nb ? na : nb, m = na < nb ? nb : na;
+        out.d.resize(m);
+        u64 carry = 0;
+        for (size_t i = 0; i < n; i++) {
+            u128 cur = (u128)a.d[i] + b.d[i] + carry;
+            out.d[i] = (u64)cur; carry = (u64)(cur >> 64);
+        }
+        const GjVec &lg = (na >= nb) ? a.d : b.d;
+        for (size_t i = n; i < m; i++) out.d[i] = lg[i];
+        while (carry && n < m) {
+            u64 v = out.d[n] + carry;
+            carry = (v < carry) ? 1 : 0;
+            out.d[n] = v; n++;
+        }
+        if (carry) out.d.push_back(1);
+        out.neg = a.neg;
+        return;
+    }
+    int c = cmpAbs(a, b);
+    if (c == 0) { out.d.clear(); out.neg = false; return; }
+    const BigInt &x = c > 0 ? a : b;
+    const BigInt &y = c > 0 ? b : a;
+    size_t nx = x.d.size(), ny = y.d.size();
+    out.d.resize(nx);
+    u64 borrow = 0;
+    for (size_t i = 0; i < ny; i++) {
+        u64 av = x.d[i], bv = y.d[i];
+        u64 t = av - bv, b1 = (av < bv);
+        u64 t2 = t - borrow, b2 = (t < borrow);
+        out.d[i] = t2; borrow = b1 | b2;
+    }
+    for (size_t i = ny; i < nx; i++) {
+        u64 av = x.d[i];
+        u64 t2 = av - borrow;
+        borrow = (av < borrow) ? 1 : 0;
+        out.d[i] = t2;
+    }
+    while (!out.d.empty() && out.d.back() == 0) out.d.pop_back();
+    out.neg = out.d.empty() ? false : x.neg;
+}
+inline void subTo(BigInt &out, const BigInt &a, const BigInt &b) {
+    if (&out == &a || &out == &b) { BigInt t = sub(a, b); out.d.swap(t.d); out.neg = t.neg; return; }
+    if (b.isZero()) { out.d.assign(a.d.begin(), a.d.end()); out.neg = a.neg; return; }
+    if (a.isZero()) { out.d.assign(b.d.begin(), b.d.end()); out.neg = !b.neg; return; }
+    if (a.neg != b.neg) {
+        size_t na = a.d.size(), nb = b.d.size();
+        size_t n = na < nb ? na : nb, m = na < nb ? nb : na;
+        out.d.resize(m);
+        u64 carry = 0;
+        for (size_t i = 0; i < n; i++) {
+            u128 cur = (u128)a.d[i] + b.d[i] + carry;
+            out.d[i] = (u64)cur; carry = (u64)(cur >> 64);
+        }
+        const GjVec &lg = (na >= nb) ? a.d : b.d;
+        for (size_t i = n; i < m; i++) out.d[i] = lg[i];
+        while (carry && n < m) {
+            u64 v = out.d[n] + carry;
+            carry = (v < carry) ? 1 : 0;
+            out.d[n] = v; n++;
+        }
+        if (carry) out.d.push_back(1);
+        out.neg = a.neg;
+        return;
+    }
+    int c = cmpAbs(a, b);
+    if (c == 0) { out.d.clear(); out.neg = false; return; }
+    const BigInt &x = c > 0 ? a : b;
+    const BigInt &y = c > 0 ? b : a;
+    size_t nx = x.d.size(), ny = y.d.size();
+    out.d.resize(nx);
+    u64 borrow = 0;
+    for (size_t i = 0; i < ny; i++) {
+        u64 av = x.d[i], bv = y.d[i];
+        u64 t = av - bv, b1 = (av < bv);
+        u64 t2 = t - borrow, b2 = (t < borrow);
+        out.d[i] = t2; borrow = b1 | b2;
+    }
+    for (size_t i = ny; i < nx; i++) {
+        u64 av = x.d[i];
+        u64 t2 = av - borrow;
+        borrow = (av < borrow) ? 1 : 0;
+        out.d[i] = t2;
+    }
+    while (!out.d.empty() && out.d.back() == 0) out.d.pop_back();
+    out.neg = out.d.empty() ? false : (c > 0 ? a.neg : !a.neg);
+}
+inline void mulTo(BigInt &out, const BigInt &a, const BigInt &b) {
+    if (&out == &a || &out == &b) { BigInt t = mul(a, b); out.d.swap(t.d); out.neg = t.neg; return; }
+    if (a.isZero() || b.isZero()) { out.d.clear(); out.neg = false; return; }
+    size_t na = a.d.size(), nb = b.d.size();
+    size_t lo = na < nb ? na : nb;
+    if (lo == 1) {
+        const BigInt &x = (na >= nb) ? a : b;
+        const BigInt &y = (na >= nb) ? b : a;
+        u64 c = y.d[0];
+        size_t nx = x.d.size();
+        out.d.resize(nx + 1);
+        u64 carry = 0;
+        for (size_t i = 0; i < nx; i++) {
+            u128 cur = (u128)x.d[i] * c + carry;
+            out.d[i] = (u64)cur;
+            carry = (u64)(cur >> 64);
+        }
+        if (carry) out.d[nx] = carry;
+        else out.d.resize(nx);
+        out.neg = (a.neg != b.neg) && !(out.d.empty() || (out.d.size() == 1 && out.d[0] == 0));
+        return;
+    }
+    bool same = (&a == &b);
+    if (same && lo < GJBIN_KARA_THRESH) {
+        out.d.resize(na + nb);
+        sqrRaw(a.d.data(), na, out.d.data());
+    } else if (same && lo >= GJBIN_NTT_THRESH && gjntt::nttWins(na, nb, true)) {
+        out.d.resize(na + nb);
+        gjntt::nttMulRaw(a.d.data(), na, a.d.data(), na, out.d.data(), true);
+    } else {
+        out.d.assign(na + nb, 0);
+        if (same) gjmul::sqrKara(a.d.data(), na, out.d.data());
+        else if (lo < GJBIN_KARA_THRESH) mulRaw(a.d.data(), na, b.d.data(), nb, out.d.data());
+        else if (lo >= GJBIN_NTT_THRESH && gjntt::nttWins(na, nb, false))
+            gjntt::nttMulRaw(a.d.data(), na, b.d.data(), nb, out.d.data(), false);
+        else gjmul::mulKara(a.d.data(), na, b.d.data(), nb, out.d.data());
+    }
+    out.norm();
+    out.neg = (a.neg != b.neg) && !out.isZero();
 }
 
 // ------------------------------------------------------------
@@ -20943,9 +21235,11 @@ inline bool fLehmer2Add(FU<CAP> &ox, FU<CAP> &oy, const FU<CAP> &x, const FU<CAP
 template<size_t CAP>
 inline bool fLehmer2(FB<CAP> &ox, FB<CAP> &oy, const FB<CAP> &x, const FB<CAP> &y,
                      u64 a00, u64 a01, u64 a10, u64 a11) {
-    if (x.n == 0 || x.n > 32 || x.n != y.n || x.n + 4 > CAP) return false;
+    if (x.n == 0 || x.n + 4 > CAP || y.n > x.n || x.n - y.n > 3) return false;
     size_t n = x.n;
-    gjbin_lehmer2_eq(ox.d, oy.d, x.d, y.d, n, a00, a01, a10, a11);
+    for (size_t i = y.n; i < n; i++) if (y.d[i] != 0) return false;
+    int ok = gjbin_lehmer2_eq(ox.d, oy.d, x.d, y.d, n, a00, a01, a10, a11);
+    if (!ok) return false;
     size_t lx = n + 1; while (lx && ox.d[lx - 1] == 0) lx--; ox.n = lx;
     if (lx + 2 < CAP) { ox.d[lx] = 0; ox.d[lx+1] = 0; ox.d[lx+2] = 0; }
     size_t ly = n + 1; while (ly && oy.d[ly - 1] == 0) ly--; oy.n = ly;
@@ -21392,11 +21686,45 @@ inline BigInt binHighLimbs(const BigInt &x, size_t k) {
     if (x.d.empty() || k >= x.d.size()) return BigInt();
     BigInt r; r.d.assign(x.d.begin() + k, x.d.end()); r.neg = x.neg; r.norm(); return r;
 }
+inline BigInt binMulGcd(const BigInt &a, const BigInt &b) {
+    size_t na = a.d.size(), nb = b.d.size();
+    if (na == 0 || nb == 0) return BigInt();
+    if (na < nb) return binMulGcd(b, a);
+    // Long x short with ratio in (1.5, 2] : two balanced products are cheaper than unequal Toom-3 here.
+    if (nb >= 192 && na > nb + (nb >> 1) && na <= nb + nb) {
+        BigInt res;
+        res.d.assign(na + nb, 0);
+        for (size_t off = 0; off < na; off += nb) {
+            size_t cn = na - off < nb ? na - off : nb;
+            BigInt chunk;
+            chunk.d.assign(a.d.begin() + off, a.d.begin() + off + cn);
+            BigInt p = mulAbs(b, chunk);
+            size_t pn = p.d.size();
+            u64 carry = 0;
+            for (size_t i = 0; i < pn; i++) {
+                u128 z = (u128)res.d[off + i] + p.d[i] + carry;
+                res.d[off + i] = (u64)z;
+                carry = (u64)(z >> 64);
+            }
+            size_t k = off + pn;
+            while (carry) {
+                u128 z = (u128)res.d[k] + carry;
+                res.d[k] = (u64)z;
+                carry = (u64)(z >> 64);
+                k++;
+            }
+        }
+        while (!res.d.empty() && res.d.back() == 0) res.d.pop_back();
+        res.neg = (a.neg != b.neg) && !res.d.empty();
+        return res;
+    }
+    return mul(a, b);
+}
 inline BigInt binMulOpt(const BigInt &a, const BigInt &b) {
     if (a.isZero() || b.isZero()) return BigInt();
     if (a.d.size() == 1) { BigInt r = mulSmall(b, a.d[0]); r.neg = (a.neg != b.neg) && !r.isZero(); return r; }
     if (b.d.size() == 1) { BigInt r = mulSmall(a, b.d[0]); r.neg = (a.neg != b.neg) && !r.isZero(); return r; }
-    return mul(a, b);
+    return binMulGcd(a, b);
 }
 inline BigInt binHApplyR0(const BinHMat &M, const BigInt &x, const BigInt &y) {
     if (binHIsId(M)) return x;
@@ -21436,34 +21764,112 @@ inline u128 binTop128(const BigInt &v, size_t shBits) {
     }
     return ((u128)hi << 64) | lo;
 }
+inline void binMulScalarInto(BigInt &out, const BigInt &x, u64 c) {
+    if (c == 0 || x.d.empty()) { out.d.clear(); out.neg = false; return; }
+    size_t n = x.d.size();
+    out.d.resize(n + 1);
+    u64 cy = gjbin_mul_1(out.d.data(), x.d.data(), n, c);
+    if (cy) out.d[n] = cy; else out.d.resize(n);
+    out.neg = x.neg && !out.d.empty();
+}
+inline void binSubMagFrom(BigInt &out, const BigInt &a, const BigInt &b) {
+    size_t na = a.d.size(), nb = b.d.size();
+    out.d.resize(na);
+    u64 *od = out.d.data();
+    const u64 *ad = a.d.data(), *bd = b.d.data();
+    u64 borrow = 0;
+    for (size_t i = 0; i < na; i++) {
+        u64 av = ad[i], bv = i < nb ? bd[i] : 0;
+        u64 t = av - bv, b1 = (av < bv);
+        u64 t2 = t - borrow, b2 = (t < borrow);
+        od[i] = t2;
+        borrow = b1 | b2;
+    }
+    size_t len = na;
+    while (len && od[len - 1] == 0) len--;
+    out.d.resize(len);
+}
+inline void binSubSignedInto(BigInt &out, const BigInt &a, const BigInt &b) {
+    if (b.d.empty()) { out.d.assign(a.d.begin(), a.d.end()); out.neg = a.neg && !out.d.empty(); return; }
+    if (a.d.empty()) { out.d.assign(b.d.begin(), b.d.end()); out.neg = !b.neg && !out.d.empty(); return; }
+    bool aneg = a.neg, bneg = !b.neg;
+    if (aneg == bneg) {
+        size_t na = a.d.size(), nb = b.d.size();
+        size_t n = na > nb ? na : nb;
+        out.d.resize(n + 1);
+        u64 *od = out.d.data();
+        const u64 *ad = a.d.data(), *bd = b.d.data();
+        u64 carry = 0;
+        for (size_t i = 0; i < n; i++) {
+            u64 av = i < na ? ad[i] : 0, bv = i < nb ? bd[i] : 0;
+            u128 z = (u128)av + bv + carry;
+            od[i] = (u64)z;
+            carry = (u64)(z >> 64);
+        }
+        if (carry) out.d[n] = carry; else out.d.resize(n);
+        out.neg = aneg && !out.d.empty();
+    } else {
+        int cmp = cmpAbs(a, b);
+        if (cmp >= 0) { binSubMagFrom(out, a, b); out.neg = aneg && !out.d.empty(); }
+        else { binSubMagFrom(out, b, a); out.neg = bneg && !out.d.empty(); }
+    }
+}
 inline bool binSubMulPos(const BigInt &x, u64 c1, const BigInt &y, u64 c2, BigInt &out) {
-    BigInt A = mulSmall(x, c1), B = mulSmall(y, c2);
-    BigInt r = sub(A, B);
-    if (r.neg) return false;
-    out = std::move(r); return true;
+    bool yz = (c2 == 0 || y.isZero());
+    if (c1 == 0 || x.isZero()) {
+        if (yz) { out.d.clear(); out.neg = false; return true; }
+        return false;
+    }
+    size_t np = x.d.size(), nq = yz ? 0 : y.d.size();
+    size_t L = np + 1; if (L < nq + 1) L = nq + 1;
+    if (out.d.size() < L + 1) out.d.resize(L + 1);
+    u64 *od = out.d.data();
+    u64 cy = gjbin_mul_1(od, x.d.data(), np, c1);
+    od[np] = cy;
+    if (np + 1 < L) std::memset(od + np + 1, 0, (L - np - 1) * sizeof(u64));
+    if (nq) {
+        u64 br = gjbin_submul_ret(od, y.d.data(), nq, c2);
+        u64 v0 = od[nq]; od[nq] = v0 - br;
+        bool borrow = (v0 < br);
+        size_t k = nq + 1;
+        while (borrow && k < L) { u64 v = od[k]; od[k] = v - 1; borrow = (v == 0); k++; }
+        if (borrow) { out.d.clear(); out.neg = false; return false; }
+    }
+    size_t len = L;
+    while (len && od[len - 1] == 0) len--;
+    out.d.resize(len);
+    out.neg = false;
+    return true;
 }
 inline BinHMat binHalfGcdBase(const BigInt &a, const BigInt &b, int target) {
-    BinHMat M = binHId();
-    BigInt x = a, y = b;
+    BinHMat M = binHId(), T;
+    BigInt x = a, y = b, nx, ny, p, q;
     while (!y.isZero() && (int)y.d.size() > target) {
         bool batched = false;
         size_t bx = binBits(x), by = binBits(y);
-        if (x.d.size() == y.d.size() && bx >= 128 && by + 64 >= bx) {
+        if (bx >= 128 && by + 64 >= bx && x.d.size() <= y.d.size() + 1) {
             size_t sh = bx - 128;
             u128 Xh = binTop128(x, sh), Yh = binTop128(y, sh);
             leh::HMat hm{1, 0, 0, 1};
             if (hgcd2_leh((u64)(Xh >> 64), (u64)Xh, (u64)(Yh >> 64), (u64)Yh, hm)) {
                 u64 a00 = (u64)hm.m00, a01 = (u64)(-hm.m01), a10 = (u64)(-hm.m10), a11 = (u64)hm.m11;
-                BigInt nx, ny;
                 if (binSubMulPos(x, a00, y, a01, nx) && binSubMulPos(y, a11, x, a10, ny)) {
-                    if ((nx.isZero() || ny.isZero() || ny.d.size() < y.d.size()) &&
-                        (nx.isZero() || ny.isZero() || cmpAbs(nx, ny) >= 0)) {
-                        BinHMat T;
-                        T.a = sub(mulSmall(M.a, a00), mulSmall(M.c, a01));
-                        T.b = sub(mulSmall(M.b, a00), mulSmall(M.d, a01));
-                        T.c = sub(mulSmall(M.c, a11), mulSmall(M.a, a10));
-                        T.d = sub(mulSmall(M.d, a11), mulSmall(M.b, a10));
-                        M = std::move(T); x = std::move(nx); y = std::move(ny);
+                    bool zeroPair = nx.isZero() || ny.isZero();
+                    if (zeroPair || (binBits(nx) < bx && binBits(ny) < by)) {
+                        binMulScalarInto(p, M.a, a00); binMulScalarInto(q, M.c, a01); binSubSignedInto(T.a, p, q);
+                        binMulScalarInto(p, M.b, a00); binMulScalarInto(q, M.d, a01); binSubSignedInto(T.b, p, q);
+                        binMulScalarInto(p, M.c, a11); binMulScalarInto(q, M.a, a10); binSubSignedInto(T.c, p, q);
+                        binMulScalarInto(p, M.d, a11); binMulScalarInto(q, M.b, a10); binSubSignedInto(T.d, p, q);
+                        bool flip = (nx.isZero() != ny.isZero())
+                                    ? nx.isZero()
+                                    : (!nx.isZero() && cmpAbs(nx, ny) < 0);
+                        if (flip) {
+                            std::swap(T.a, T.c); std::swap(T.b, T.d);
+                            std::swap(nx, ny);
+                        }
+                        std::swap(M.a, T.a); std::swap(M.b, T.b);
+                        std::swap(M.c, T.c); std::swap(M.d, T.d);
+                        std::swap(x, nx); std::swap(y, ny);
                         batched = true;
                     }
                 }
@@ -21481,11 +21887,14 @@ inline BinHMat binHalfGcdBase(const BigInt &a, const BigInt &b, int target) {
     }
     return M;
 }
+#ifndef GJBIN_HGCD_BASE
+#define GJBIN_HGCD_BASE 128
+#endif
 inline BinHMat binHalfGcdT(const BigInt &a, const BigInt &b, int target, int dep = 0) {
     if (b.isZero() || (int)b.d.size() <= target) return binHId();
     if (dep > 200) return binHId();
     int n = (int)a.d.size();
-    if (n <= 64) return binHalfGcdBase(a, b, target);
+    if (n <= GJBIN_HGCD_BASE) return binHalfGcdBase(a, b, target);
     int sh = n / 2;
     BigInt a1 = binHighLimbs(a, (size_t)sh), b1 = binHighLimbs(b, (size_t)sh);
     BinHMat R = binHalfGcdT(a1, b1, (int)a1.d.size() / 2 + 4, dep + 1);
@@ -21494,7 +21903,10 @@ inline BinHMat binHalfGcdT(const BigInt &a, const BigInt &b, int target, int dep
     if (d.neg) d.neg = false;
     if (d.isZero() || (int)d.d.size() <= target) return R;
     BigInt q, r;
-    divmod(c, d, q, r);
+    if (c.d.size() >= d.d.size() && c.d.size() <= d.d.size() + 2)
+        divmodAbsKnuth(c, d, q, r);
+    else
+        divmod(c, d, q, r);
     R = binHStep(R, q);
     c = std::move(d); d = std::move(r);
     if (d.isZero() || (int)d.d.size() <= target) return R;
@@ -21509,8 +21921,12 @@ inline BigInt gcdHalf(const BigInt &aIn, const BigInt &bIn) {
     if (b.isZero()) return a;
     if (cmpAbs(a, b) < 0) std::swap(a, b);
     while (!b.isZero()) {
-        if (a.d.size() <= 1080 && b.d.size() <= 1080) return gcdLehmerFixed<1100>(a, b);
-        if (b.d.size() <= 1080) {
+#ifndef GJBIN_HGCD_FIXED_SWITCH
+#define GJBIN_HGCD_FIXED_SWITCH 2190
+#endif
+        if (a.d.size() <= GJBIN_HGCD_FIXED_SWITCH && b.d.size() <= GJBIN_HGCD_FIXED_SWITCH)
+            return gcdLehmerFixed<2200>(a, b);
+        if (b.d.size() <= GJBIN_HGCD_FIXED_SWITCH) {
             BigInt q, r; divmod(a, b, q, r);
             if (r.isZero()) return b;
             a = std::move(b); b = std::move(r); continue;
@@ -21523,18 +21939,28 @@ inline BigInt gcdHalf(const BigInt &aIn, const BigInt &bIn) {
         if (nb.isZero()) return absVal(na);
         if (cmpAbs(na, nb) < 0) std::swap(na, nb);
         if (nb.d.size() >= b.d.size()) {
-            BigInt q, r; divmod(na, nb, q, r); a = std::move(nb); b = std::move(r);
+            BigInt q, r;
+            if (na.d.size() >= nb.d.size() && na.d.size() <= nb.d.size() + 2)
+                divmodAbsKnuth(na, nb, q, r);
+            else
+                divmod(na, nb, q, r);
+            a = std::move(nb); b = std::move(r);
         } else { a = std::move(na); b = std::move(nb); }
     }
     return a;
 }
 inline BigInt gcdLehmer(const BigInt &a, const BigInt &b) {
     size_t mx = a.d.size() > b.d.size() ? a.d.size() : b.d.size();
-    if (mx <= 1096) return gcdLehmerFixed<1100>(a, b);
-    if (mx <= 2190) return gcdLehmerFixed<2200>(a, b);
-    if (mx <= 4380) return gcdLehmerFixed<4400>(a, b);
-    if (mx <= 8760) return gcdLehmerFixed<8800>(a, b);
-    if (mx <= 15000) return gcdLehmerFixed<17600>(a, b);
+#ifndef GJBIN_GCD_FIXED_MAX
+#define GJBIN_GCD_FIXED_MAX 10000
+#endif
+    if (mx <= GJBIN_GCD_FIXED_MAX) {
+        if (mx <= 1096) return gcdLehmerFixed<1100>(a, b);
+        if (mx <= 2190) return gcdLehmerFixed<2200>(a, b);
+        if (mx <= 4380) return gcdLehmerFixed<4400>(a, b);
+        if (mx <= 8760) return gcdLehmerFixed<8800>(a, b);
+        return gcdLehmerFixed<17600>(a, b);
+    }
     if (std::getenv("GJBIN_GCD_OLD") == nullptr) return gcdHalf(a, b);
     using namespace leh;
     SNum X, Y;
@@ -28379,6 +28805,27 @@ inline GjVec powModMontVec(const BigInt &base, const BigInt &exp,
     montMulRaw(ctx, aM.data(), ctx.R2.data(), aM.data(), scratch.data());
     const int W = 6;
     const int TS = 1 << (W - 1);
+    const u64 *ew = exp.d.empty() ? nullptr : exp.d.data();
+    int ebits = (int)exp.bitLength();
+    if (ebits <= 96) {
+        bool started = false;
+        for (int bit = ebits - 1; bit >= 0; bit--) {
+            bool one = ((ew[(size_t)(bit >> 6)] >> (bit & 63)) & 1ULL) != 0;
+            if (!started) {
+                if (!one) continue;
+                for (int k = 0; k < n; k++) cur[(size_t)k] = aM[(size_t)k];
+                started = true;
+                continue;
+            }
+            montSqrRaw(ctx, cur.data(), buf.data(), scratch.data());
+            cur.swap(buf);
+            if (one) {
+                montMulRaw(ctx, cur.data(), aM.data(), buf.data(), scratch.data());
+                cur.swap(buf);
+            }
+        }
+        return cur;
+    }
     GjVec tab((size_t)TS * (size_t)n, 0);
     for (int i = 0; i < n; i++) tab[(size_t)i] = aM[(size_t)i];
     GjVec a2((size_t)n, 0);
@@ -28388,8 +28835,6 @@ inline GjVec powModMontVec(const BigInt &base, const BigInt &exp,
     }
     for (int i = 0; i < n; i++) cur[(size_t)i] = ctx.oneM[(size_t)i];
     bool started = false;
-    const u64 *ew = exp.d.empty() ? nullptr : exp.d.data();
-    int ebits = (int)exp.bitLength();
     int i = ebits - 1;
     while (i >= 0) {
         if (!((ew[(size_t)(i >> 6)] >> (i & 63)) & 1ULL)) {
@@ -28438,12 +28883,34 @@ inline BigInt powModWithCtx(const BigInt &base, const BigInt &exp, const MontCtx
     return out;
 }
 
+inline u64 mulModU64(u64 a, u64 b, u64 m) {
+    if (m <= 0xffffffffULL) return (a * b) % m;
+    return (u64)(((u128)a * b) % m);
+}
+inline u64 powModU64(u64 a, u64 e, u64 m) {
+    if (m == 0) return 0;
+    u64 r = 1 % m;
+    a %= m;
+    while (e) {
+        if (e & 1) r = mulModU64(r, a, m);
+        a = mulModU64(a, a, m);
+        e >>= 1;
+    }
+    return r;
+}
+
 inline BigInt powMod(const BigInt &base, const BigInt &exp, const BigInt &m) {
     if (m.isZero()) throw std::runtime_error("GJBIN: modulus is zero");
     if (m.neg) throw std::invalid_argument("GJBIN: negative modulus");
     if (m.isOne()) return BigInt();
     if (exp.isNeg()) throw std::invalid_argument("GJBIN: negative exponent");
     if (exp.isZero()) return BigInt(1ULL);
+    if (!base.neg && !exp.neg && base.d.size() <= 1 && exp.d.size() <= 1 && m.d.size() <= 1) {
+        u64 ub = base.d.empty() ? 0 : base.d[0];
+        u64 ue = exp.d.empty() ? 0 : exp.d[0];
+        u64 um = m.d.empty() ? 0 : m.d[0];
+        return BigInt(powModU64(ub, ue, um));
+    }
     if (m.isOdd()) {
         // ͬһģ����������ʱ���� Montgomery Ԥ���㣨mod / n0inv / R / R2����
         // ����ÿ���������� 2^(128n) mod m �Ĵ������
