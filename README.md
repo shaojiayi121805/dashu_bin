@@ -1,8 +1,32 @@
 # dashu_bin
 
-一个用 C++ 写的任意精度整数（大整数）实验库，目前仍在开发中，接口和实现都可能变化。
+一个用 C++11 写的任意精度整数（大整数）实验库，核心只需要一个头文件 `dashu_bin.h`。
 
-这个仓库之前放过较早的版本。现在保留当前的主头文件、最小示例、基础自检，以及内核通用化阶段的模块源码；旧版内容可以在 git 历史里查看。
+- **单头文件、无外部依赖**：`#include "dashu_bin.h"` 即可使用，核心不依赖 GMP/Boost 等库。
+- **能做什么**：大整数加减乘除、幂模、模逆、GCD/扩展 GCD、十进制/十六进制转换等。
+- **附带内容**：GJ-DSL、x86-64 直线 JIT 原型，以及汇编、IR、并行等模块源码、测试与示例。
+- **当前状态**：个人实验项目，接口和实现仍在变化，不保证生产可用。
+
+**快速尝试**：
+
+```cpp
+#include "dashu_bin.h"
+#include <cstdio>
+
+int main() {
+    gjbin::BigInt a("123456789012345678901234567890");
+    gjbin::BigInt b("98765432109876543210");
+    gjbin::BigInt p = gjbin::mul(a, b);
+    std::printf("%s\n", p.toDec().c_str());
+}
+```
+
+```powershell
+g++ -O2 -std=c++11 -I . your.cpp -o demo
+.\demo.exe
+```
+
+更多用法见 [examples/quickstart.cpp](examples/quickstart.cpp)，仓库内容见下表。
 
 ## 仓库内容
 
