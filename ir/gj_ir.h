@@ -15,6 +15,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -173,11 +174,20 @@ inline const std::vector<OpSig> &opTable() {
         {"bigint.neg", 1, 1, Type::BigInt, 1, {Type::BigInt, Type::Void, Type::Void, Type::Void}, false},
         {"bigint.powmod", 3, 3, Type::BigInt, 3, {Type::BigInt, Type::BigInt, Type::BigInt, Type::Void}, false},
         {"bigint.mont_powmod", 3, 3, Type::BigInt, 3, {Type::BigInt, Type::BigInt, Type::BigInt, Type::Void}, false},
+        {"bigint.mont_mul", 3, 3, Type::BigInt, 3, {Type::BigInt, Type::BigInt, Type::BigInt, Type::Void}, false},
         {"bigint.shl", 2, 2, Type::BigInt, 2, {Type::BigInt, Type::I64, Type::Void, Type::Void}, false},
         {"bigint.shr", 2, 2, Type::BigInt, 2, {Type::BigInt, Type::I64, Type::Void, Type::Void}, false},
         {"bigint.cmp", 2, 2, Type::I64, 2, {Type::BigInt, Type::BigInt, Type::Void, Type::Void}, false},
         {"bigint.add_chain", 2, 64, Type::BigInt, 1, {Type::BigInt, Type::Void, Type::Void, Type::Void}, false},
         {"mem.alloc", 1, 1, Type::Mem, 1, {Type::I64, Type::Void, Type::Void, Type::Void}, false},
+        {"mem.load", 2, 2, Type::Limb, 2, {Type::Mem, Type::I64, Type::Void, Type::Void}, false},
+        {"mem.store", 3, 3, Type::Limb, 3, {Type::Mem, Type::I64, Type::Limb, Type::Void}, false},
+        {"limb.add", 2, 2, Type::Limb, 2, {Type::Limb, Type::Limb, Type::Void, Type::Void}, false},
+        {"limb.sub", 2, 2, Type::Limb, 2, {Type::Limb, Type::Limb, Type::Void, Type::Void}, false},
+        {"limb.mul", 2, 2, Type::Limb, 2, {Type::Limb, Type::Limb, Type::Void, Type::Void}, false},
+        {"limb.xor", 2, 2, Type::Limb, 2, {Type::Limb, Type::Limb, Type::Void, Type::Void}, false},
+        {"limb.from_bigint", 1, 1, Type::Limb, 1, {Type::BigInt, Type::Void, Type::Void, Type::Void}, false},
+        {"bigint.from_limb", 1, 1, Type::BigInt, 1, {Type::Limb, Type::Void, Type::Void, Type::Void}, false},
     };
     return t;
 }
@@ -188,7 +198,14 @@ inline const OpSig *findOp(const std::string &op) {
 }
 inline bool isTerminator(const std::string &op) { return op == "ret" || op == "br"; }
 inline bool isAllowedAttr(const std::string &a) {
-    return a == "parallel" || a == "mont-combo" || a == "mont-hw" || a == "ntt";
+    if (a == "parallel" || a == "mont-combo" || a == "mont-hw" || a == "ntt" || a == "ntt-jntt") return true;
+    // B11: transform length chosen by passNttPlanning, e.g. "nttN128" (power of two >= 2).
+    if (a.rfind("nttN", 0) == 0 && a.size() > 4) {
+        for (size_t i = 4; i < a.size(); i++)
+            if (!std::isdigit((unsigned char)a[i])) return false;
+        return true;
+    }
+    return false;
 }
 
 // ============================================================================
@@ -1016,10 +1033,12 @@ struct Value {
     BigInt bi;
     long long i64 = 0;
     bool b = false;
+    std::shared_ptr<std::vector<BigInt>> mem;
     std::string str() const {
-        if (type == Type::BigInt) return bi.toDec();
+        if (type == Type::BigInt || type == Type::Limb) return bi.toDec();
         if (type == Type::I64) return std::to_string(i64);
         if (type == Type::Bool) return b ? "true" : "false";
+        if (type == Type::Mem) return "mem";
         return "?";
     }
 };
@@ -1031,26 +1050,33 @@ inline long long parseI64Literal(const std::string &s) {
     return v;
 }
 
-inline Value evalModule(const Module &m, const std::string &funcName, std::string &err) {
+inline uint64_t lowLimb(const BigInt &b) {
+    return b.d.empty() ? 0ULL : b.d[0];
+}
+
+inline Value evalModuleArgs(const Module &m, const std::string &funcName,
+                            const std::vector<BigInt> &args, std::string &err) {
     const Function *fn = nullptr;
     for (const auto &f : m.funcs) if (f.name == withSigil(funcName, '@')) fn = &f;
     if (!fn) { err = "eval: function not found: " + funcName; return {}; }
-    if (!fn->params.empty()) { err = "eval: function parameters are not supported (no runtime input binding)"; return {}; }
-    if (fn->blocks.size() != 1) { err = "eval: only single-block functions are supported"; return {}; }
-    const Block &b = fn->blocks[0];
-    std::map<std::string, Value> vals;
     std::map<std::string, Value> consts;
     try {
         for (const auto &c : m.consts) {
             Value v; v.type = c.type;
-            if (c.type == Type::BigInt) v.bi = BigInt(c.literal);
+            if (c.type == Type::BigInt || c.type == Type::Limb) v.bi = BigInt(c.literal);
             else if (c.type == Type::I64) v.i64 = parseI64Literal(c.literal);
             else if (c.type == Type::Bool) v.b = (c.literal == "true");
             else { err = "eval: unsupported constant type for " + c.name; return {}; }
             consts[c.name] = v;
         }
+        std::map<std::string, const Block*> blocks;
+        for (const auto &b : fn->blocks) blocks[b.label] = &b;
+        if (fn->blocks.empty()) { err = "eval: function has no blocks"; return {}; }
+        if (args.size() != fn->params.size()) { err = "eval: argument count mismatch"; return {}; }
+
+        std::map<std::string, Value> vals;
         auto get = [&](const std::string &tok) -> Value {
-            if (tok[0] == '@') {
+            if (!tok.empty() && tok[0] == '@') {
                 auto it = consts.find(tok);
                 if (it == consts.end()) throw std::runtime_error("undefined constant " + tok);
                 return it->second;
@@ -1059,69 +1085,142 @@ inline Value evalModule(const Module &m, const std::string &funcName, std::strin
             if (it == vals.end()) throw std::runtime_error("undefined value " + tok);
             return it->second;
         };
-        for (const auto &in : b.insts) {
-            Value r;
-            if (in.op == "ret") {
-                if (in.args.empty()) { r.type = Type::Void; return r; }
-                return get(in.args[0]);
-            }
-            if (in.op == "br") { err = "eval: branches are not supported by host evaluator"; return {}; }
-            if (in.op == "bigint.const") { r.type = Type::BigInt; r.bi = BigInt(in.args.at(0)); }
-            else if (in.op == "i64.const") { r.type = Type::I64; r.i64 = parseI64Literal(in.args.at(0)); }
-            else if (in.op == "bool.const") { r.type = Type::Bool; r.b = in.args.at(0) == "true"; }
-            else if (in.op == "limb.const") { r.type = Type::Limb; r.bi = BigInt(in.args.at(0)); }
-            else if (in.op == "i64.add") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 + (unsigned long long)c.i64); }
-            else if (in.op == "i64.sub") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 - (unsigned long long)c.i64); }
-            else if (in.op == "i64.mul") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 * (unsigned long long)c.i64); }
-            else if (in.op == "i64.div") { Value a = get(in.args[0]), c = get(in.args[1]); if (c.i64 == 0) throw std::runtime_error("i64 division by zero"); if (c.i64 == -1) { r.i64 = (long long)(0ULL - (unsigned long long)a.i64); } else r.i64 = a.i64 / c.i64; r.type = Type::I64; }
-            else if (in.op == "i64.mod") { Value a = get(in.args[0]), c = get(in.args[1]); if (c.i64 == 0) throw std::runtime_error("i64 mod by zero"); if (c.i64 == -1) r.i64 = 0; else r.i64 = a.i64 % c.i64; r.type = Type::I64; }
-            else if (in.op == "i64.and") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = a.i64 & c.i64; }
-            else if (in.op == "i64.or") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = a.i64 | c.i64; }
-            else if (in.op == "i64.xor") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = a.i64 ^ c.i64; }
-            else if (in.op == "i64.shl") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 << ((unsigned)c.i64 & 63)); }
-            else if (in.op == "i64.shr") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)(a.i64 >> ((unsigned)c.i64 & 63)); }
-            else if (in.op == "i64.eq") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.i64 == c.i64; }
-            else if (in.op == "i64.lt") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.i64 < c.i64; }
-            else if (in.op == "bool.and") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.b && c.b; }
-            else if (in.op == "bool.or") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.b || c.b; }
-            else if (in.op == "bool.xor") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.b != c.b; }
-            else if (in.op == "bool.not") { Value a = get(in.args[0]); r.type = Type::Bool; r.b = !a.b; }
-            else if (in.op == "bigint.add") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::BigInt; r.bi = gjbin::add(a.bi, c.bi); }
-            else if (in.op == "bigint.sub") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::BigInt; r.bi = gjbin::sub(a.bi, c.bi); }
-            else if (in.op == "bigint.mul") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::BigInt; r.bi = gjbin::mul(a.bi, c.bi); }
-            else if (in.op == "bigint.div") { Value a = get(in.args[0]), c = get(in.args[1]); if (c.bi.isZero()) throw std::runtime_error("bigint division by zero"); r.type = Type::BigInt; r.bi = gjbin::div(a.bi, c.bi); }
-            else if (in.op == "bigint.mod") { Value a = get(in.args[0]), c = get(in.args[1]); if (c.bi.isZero()) throw std::runtime_error("bigint mod by zero"); r.type = Type::BigInt; r.bi = gjbin::mod(a.bi, c.bi); }
-            else if (in.op == "bigint.gcd") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::BigInt; r.bi = gjbin::gcd(a.bi, c.bi); }
-            else if (in.op == "bigint.neg") { Value a = get(in.args[0]); r.type = Type::BigInt; r.bi = gjbin::negate(a.bi); }
-            else if (in.op == "bigint.powmod" || in.op == "bigint.mont_powmod") {
-                Value a = get(in.args[0]), e = get(in.args[1]), mod = get(in.args[2]);
-                if (mod.bi.isZero()) throw std::runtime_error("powmod modulus is zero");
-                r.type = Type::BigInt; r.bi = gjbin::powMod(a.bi, e.bi, mod.bi);
-            }
-            else if (in.op == "bigint.shl" || in.op == "bigint.shr") {
-                Value a = get(in.args[0]), k = get(in.args[1]);
-                if (k.i64 < 0) throw std::runtime_error("negative shift count");
-                if (k.i64 > 1000000) throw std::runtime_error("shift count too large");
-                r.type = Type::BigInt; r.bi = a.bi;
-                if (in.op == "bigint.shl") r.bi.shlBitsInPlace((size_t)k.i64);
-                else r.bi.shrBitsInPlace((size_t)k.i64);
-            }
-            else if (in.op == "bigint.cmp") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = gjbin::cmp(a.bi, c.bi); }
-            else if (in.op == "bigint.add_chain") {
-                r.type = Type::BigInt; r.bi = BigInt(0);
-                for (const auto &a : in.args) r.bi = gjbin::add(r.bi, get(a).bi);
-            }
-            else { err = "eval: unsupported op '" + in.op + "'"; return {}; }
-            if (!in.result.empty()) vals[in.result] = r;
+        auto bindParams = [&](const std::vector<Param> &ps, const std::vector<Value> &as) {
+            if (ps.size() != as.size()) throw std::runtime_error("block argument count mismatch");
+            for (size_t i = 0; i < ps.size(); ++i) vals[ps[i].name] = as[i];
+        };
+        auto toValue = [](const Param &p, const BigInt &x) {
+            Value v; v.type = p.type;
+            if (p.type == Type::I64) v.i64 = (long long)(x.d.empty() ? 0ULL : x.d[0]);
+            else if (p.type == Type::Bool) v.b = !x.isZero();
+            else if (p.type == Type::Limb) v.bi = BigInt(lowLimb(x));
+            else v.bi = x;
+            return v;
+        };
+        std::vector<Value> entryArgs;
+        for (size_t i = 0; i < fn->params.size(); ++i)
+            entryArgs.push_back(toValue(fn->params[i], args[i]));
+        const Block *cur = &fn->blocks[0];
+        if (cur->params.empty()) {
+            for (size_t i = 0; i < fn->params.size(); ++i) vals[fn->params[i].name] = entryArgs[i];
+        } else {
+            bindParams(cur->params, entryArgs);
         }
-        err = "eval: fell off end of block (missing ret)";
-        return {};
+        size_t steps = 0;
+        for (;;) {
+            if (++steps > 10000000ULL) { err = "eval: step limit exceeded (possible loop)"; return {}; }
+            bool jumped = false;
+            for (const auto &in : cur->insts) {
+                Value r;
+                if (in.op == "ret") {
+                    if (in.args.empty()) { r.type = Type::Void; return r; }
+                    return get(in.args[0]);
+                }
+                if (in.op == "br") {
+                    size_t pick = 0;
+                    if (in.targets.size() == 2) {
+                        if (in.args.empty()) throw std::runtime_error("conditional br missing condition");
+                        pick = get(in.args[0]).b ? 0 : 1;
+                    } else if (in.targets.size() != 1) {
+                        throw std::runtime_error("br expects 1 or 2 targets");
+                    }
+                    const BlockRef &t = in.targets[pick];
+                    std::vector<Value> av;
+                    for (const auto &a : t.args) av.push_back(get(a));
+                    auto it = blocks.find(t.label);
+                    if (it == blocks.end()) throw std::runtime_error("unknown block " + t.label);
+                    cur = it->second;
+                    bindParams(cur->params, av);
+                    jumped = true;
+                    break;
+                }
+                if (in.op == "bigint.const") { r.type = Type::BigInt; r.bi = BigInt(in.args.at(0)); }
+                else if (in.op == "i64.const") { r.type = Type::I64; r.i64 = parseI64Literal(in.args.at(0)); }
+                else if (in.op == "bool.const") { r.type = Type::Bool; r.b = in.args.at(0) == "true"; }
+                else if (in.op == "limb.const") { r.type = Type::Limb; r.bi = BigInt(lowLimb(BigInt(in.args.at(0)))); }
+                else if (in.op == "i64.add") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 + (unsigned long long)c.i64); }
+                else if (in.op == "i64.sub") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 - (unsigned long long)c.i64); }
+                else if (in.op == "i64.mul") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 * (unsigned long long)c.i64); }
+                else if (in.op == "i64.div") { Value a = get(in.args[0]), c = get(in.args[1]); if (c.i64 == 0) throw std::runtime_error("i64 division by zero"); if (c.i64 == -1) { r.i64 = (long long)(0ULL - (unsigned long long)a.i64); } else r.i64 = a.i64 / c.i64; r.type = Type::I64; }
+                else if (in.op == "i64.mod") { Value a = get(in.args[0]), c = get(in.args[1]); if (c.i64 == 0) throw std::runtime_error("i64 mod by zero"); if (c.i64 == -1) r.i64 = 0; else r.i64 = a.i64 % c.i64; r.type = Type::I64; }
+                else if (in.op == "i64.and") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = a.i64 & c.i64; }
+                else if (in.op == "i64.or") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = a.i64 | c.i64; }
+                else if (in.op == "i64.xor") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = a.i64 ^ c.i64; }
+                else if (in.op == "i64.shl") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 << ((unsigned)c.i64 & 63)); }
+                else if (in.op == "i64.shr") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = (long long)((unsigned long long)a.i64 >> ((unsigned)c.i64 & 63)); }
+                else if (in.op == "i64.eq") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.i64 == c.i64; }
+                else if (in.op == "i64.lt") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.i64 < c.i64; }
+                else if (in.op == "bool.and") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.b && c.b; }
+                else if (in.op == "bool.or") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.b || c.b; }
+                else if (in.op == "bool.xor") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::Bool; r.b = a.b != c.b; }
+                else if (in.op == "bool.not") { Value a = get(in.args[0]); r.type = Type::Bool; r.b = !a.b; }
+                else if (in.op == "bigint.add") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::BigInt; r.bi = gjbin::add(a.bi, c.bi); }
+                else if (in.op == "bigint.sub") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::BigInt; r.bi = gjbin::sub(a.bi, c.bi); }
+                else if (in.op == "bigint.mul") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::BigInt; r.bi = gjbin::mul(a.bi, c.bi); }
+                else if (in.op == "bigint.div") { Value a = get(in.args[0]), c = get(in.args[1]); if (c.bi.isZero()) throw std::runtime_error("bigint division by zero"); r.type = Type::BigInt; r.bi = gjbin::div(a.bi, c.bi); }
+                else if (in.op == "bigint.mod") { Value a = get(in.args[0]), c = get(in.args[1]); if (c.bi.isZero()) throw std::runtime_error("bigint mod by zero"); r.type = Type::BigInt; r.bi = gjbin::mod(a.bi, c.bi); }
+                else if (in.op == "bigint.gcd") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::BigInt; r.bi = gjbin::gcd(a.bi, c.bi); }
+                else if (in.op == "bigint.neg") { Value a = get(in.args[0]); r.type = Type::BigInt; r.bi = gjbin::negate(a.bi); }
+                else if (in.op == "bigint.powmod" || in.op == "bigint.mont_powmod") {
+                    Value a = get(in.args[0]), e = get(in.args[1]), mod = get(in.args[2]);
+                    if (mod.bi.isZero()) throw std::runtime_error("powmod modulus is zero");
+                    r.type = Type::BigInt; r.bi = gjbin::powMod(a.bi, e.bi, mod.bi);
+                }
+                else if (in.op == "bigint.mont_mul") {
+                    Value a = get(in.args[0]), c = get(in.args[1]), mod = get(in.args[2]);
+                    BigInt out; if (!gjisa::detail::montMulBig(a.bi, c.bi, mod.bi, out)) throw std::runtime_error("mont_mul requires odd modulus > 1");
+                    r.type = Type::BigInt; r.bi = out;
+                }
+                else if (in.op == "bigint.shl" || in.op == "bigint.shr") {
+                    Value a = get(in.args[0]), k = get(in.args[1]);
+                    if (k.i64 < 0) throw std::runtime_error("negative shift count");
+                    if (k.i64 > 1000000) throw std::runtime_error("shift count too large");
+                    r.type = Type::BigInt; r.bi = a.bi;
+                    if (in.op == "bigint.shl") r.bi.shlBitsInPlace((size_t)k.i64);
+                    else r.bi.shrBitsInPlace((size_t)k.i64);
+                }
+                else if (in.op == "bigint.cmp") { Value a = get(in.args[0]), c = get(in.args[1]); r.type = Type::I64; r.i64 = gjbin::cmp(a.bi, c.bi); }
+                else if (in.op == "limb.from_bigint") { Value a = get(in.args[0]); r.type = Type::Limb; r.bi = BigInt(lowLimb(a.bi)); }
+                else if (in.op == "bigint.from_limb") { Value a = get(in.args[0]); r.type = Type::BigInt; r.bi = BigInt(lowLimb(a.bi)); }
+                                else if (in.op == "bigint.add_chain") {
+                    r.type = Type::BigInt; r.bi = BigInt(0);
+                    for (const auto &a : in.args) r.bi = gjbin::add(r.bi, get(a).bi);
+                }
+                else if (in.op == "mem.alloc") {
+                    Value n = get(in.args.at(0));
+                    if (n.i64 < 0 || n.i64 > 1000000) throw std::runtime_error("mem.alloc size out of range");
+                    r.type = Type::Mem; r.mem = std::make_shared<std::vector<BigInt>>((size_t)n.i64, BigInt(0));
+                }
+                else if (in.op == "mem.load" || in.op == "mem.store") {
+                    Value mv = get(in.args.at(0)), iv = get(in.args.at(1));
+                    if (mv.type != Type::Mem || !mv.mem) throw std::runtime_error("mem op on non-mem value");
+                    if (iv.i64 < 0 || (size_t)iv.i64 >= mv.mem->size()) throw std::runtime_error("mem index out of range");
+                    if (in.op == "mem.load") { r.type = Type::Limb; r.bi = (*mv.mem)[(size_t)iv.i64]; }
+                    else { Value x = get(in.args.at(2)); r.type = Type::Limb; r.bi = BigInt(lowLimb(x.bi)); (*mv.mem)[(size_t)iv.i64] = r.bi; }
+                }
+                else if (in.op == "limb.add" || in.op == "limb.sub" || in.op == "limb.mul" || in.op == "limb.xor") {
+                    Value a = get(in.args.at(0)), c = get(in.args.at(1));
+                    uint64_t x = a.bi.d.empty() ? 0ULL : a.bi.d[0];
+                    uint64_t y = c.bi.d.empty() ? 0ULL : c.bi.d[0];
+                    uint64_t z = (in.op == "limb.add") ? (x + y)
+                          : (in.op == "limb.sub") ? (x - y)
+                          : (in.op == "limb.mul") ? (x * y) : (x ^ y);
+                    r.type = Type::Limb; r.bi = BigInt(z);
+                }
+                else { err = "eval: unsupported op '" + in.op + "'"; return {}; }
+                if (!in.result.empty()) vals[in.result] = r;
+            }
+            if (!jumped) { err = "eval: fell off end of block (missing ret/br)"; return {}; }
+        }
     } catch (const std::exception &ex) {
         err = std::string("eval exception: ") + ex.what();
         return {};
     }
 }
 
+inline Value evalModule(const Module &m, const std::string &funcName, std::string &err) {
+    return evalModuleArgs(m, funcName, {}, err);
+}
 inline std::string evalToDec(const Module &m, const std::string &funcName, std::string &err) {
     Value v = evalModule(m, funcName, err);
     if (!err.empty()) return "";
@@ -1205,6 +1304,7 @@ struct NttPlan {
     std::string result;
     bool useNtt = false;
     size_t nttLen = 0;
+    size_t coeffLen = 0; // B11: limb-convolution transform length (power of two), actually lowered
     size_t twiddleEntries = 0;
     size_t constPoolAdd = 0;
     MulStrategy fallback = MulStrategy::Karatsuba;
@@ -1215,7 +1315,15 @@ struct NttConfig {
     int minBits = 2048;
     size_t maxDim = 8192;
     size_t constPoolCapacity = 65536;
+    bool useJntt = false; // emit OP_JNTT instead of OP_NTT_BUTTERFLY for the butterfly network
 };
+inline uint64_t nttMulModU64(uint64_t a, uint64_t b, uint64_t p) { return (a * b) % p; }
+inline uint64_t nttPowModU64(uint64_t a, uint64_t e, uint64_t p) {
+    uint64_t r = 1 % p; a %= p;
+    while (e) { if (e & 1ULL) r = nttMulModU64(r, a, p); a = nttMulModU64(a, a, p); e >>= 1; }
+    return r;
+}
+
 struct LayoutConfig {
     int limbBits = 64;
     bool littleEndian = true;
@@ -1410,9 +1518,9 @@ inline void passNttPlanning(Module &m, const PassOptions &opt, PassReport &rep) 
     if (!opt.enableNtt) return;
     rep.lines.push_back("[pass] ntt-planning begin");
     size_t poolUsed = 0;
-    for (const auto &f : m.funcs) {
-        for (const auto &b : f.blocks) {
-            for (const auto &in : b.insts) {
+    for (auto &f : m.funcs) {
+        for (auto &b : f.blocks) {
+            for (auto &in : b.insts) {
                 if (in.op != "bigint.mul") continue;
                 int wa = valueBitLen(in.args[0], m, f, opt.thr);
                 int wb = valueBitLen(in.args[1], m, f, opt.thr);
@@ -1434,9 +1542,26 @@ inline void passNttPlanning(Module &m, const PassOptions &opt, PassReport &rep) 
                         p.useNtt = false; p.fallback = MulStrategy::Toom;
                         p.reason = "const_pool_capacity=" + std::to_string(opt.ntt.constPoolCapacity) + " exceeded -> fallback toom";
                     } else {
-                        p.useNtt = true; p.nttLen = n; p.twiddleEntries = n / 2; p.constPoolAdd = 1;
-                        poolUsed += 1;
-                        p.reason = "pattern=bigint.mul convolution; ntt_len=" + std::to_string(n) + " <= maxDim=" + std::to_string(opt.ntt.maxDim);
+                        size_t limbsA = (size_t)((wa + 63) / 64); if (limbsA == 0) limbsA = 1;
+                        size_t limbsB = (size_t)((wb + 63) / 64); if (limbsB == 0) limbsB = 1;
+                        size_t needed = limbsA + limbsB - 1;
+                        size_t coeffN = 2;
+                        while (coeffN < needed) coeffN <<= 1;
+                        if (coeffN > (size_t)1 << 21) {
+                            p.useNtt = false; p.fallback = MulStrategy::Toom;
+                            p.reason = "coeff_ntt_len=" + std::to_string(coeffN) + " exceeds 2^21 prime capacity -> fallback toom";
+                        } else {
+                            p.useNtt = true; p.nttLen = n; p.coeffLen = coeffN;
+                            p.twiddleEntries = n / 2; p.constPoolAdd = 1;
+                            poolUsed += 1;
+                            p.reason = "pattern=bigint.mul convolution; ntt_len=" + std::to_string(n) +
+                                       " coeff_len=" + std::to_string(coeffN) +
+                                       " <= maxDim=" + std::to_string(opt.ntt.maxDim);
+                            if (!hasAttr(in, "ntt")) in.attrs.push_back("ntt");
+                            if (opt.ntt.useJntt && !hasAttr(in, "ntt-jntt")) in.attrs.push_back("ntt-jntt");
+                            std::string nAttr = "nttN" + std::to_string(coeffN);
+                            if (!hasAttr(in, nAttr)) in.attrs.push_back(nAttr);
+                        }
                     }
                 }
                 rep.nttPlans.push_back(p);
@@ -1446,10 +1571,11 @@ inline void passNttPlanning(Module &m, const PassOptions &opt, PassReport &rep) 
                   << " decision=" << (p.useNtt ? "NTT" : "fallback") << " strategy="
                   << (p.useNtt ? "ntt" : mulStrategyName(p.fallback));
                 if (p.useNtt)
-                    o << " nttLen=" << p.nttLen << " twiddleTableEntries=" << p.twiddleEntries
+                    o << " nttLen=" << p.nttLen << " coeffLen=" << p.coeffLen
+                      << " twiddleTableEntries=" << p.twiddleEntries
                       << " constPoolAdd=" << p.constPoolAdd;
                 else
-                    o << " nttLen=0 twiddleTableEntries=0 constPoolAdd=0";
+                    o << " nttLen=0 coeffLen=0 twiddleTableEntries=0 constPoolAdd=0";
                 o << " reason=" << p.reason;
                 rep.lines.push_back(o.str());
             }
@@ -1551,7 +1677,907 @@ struct LowerResult {
     std::string error;
 };
 
-inline LowerResult lowerModule(const Module &m, const std::string &entry = "main") {
+inline LowerResult lowerModuleCFG(const Module &m, const Function &fn, const std::vector<Value> &args) {
+    LowerResult r;
+    if (args.size() != fn.params.size()) {
+        r.error = "lowering: argument count mismatch (got " + std::to_string(args.size()) +
+                  ", expected " + std::to_string(fn.params.size()) + ")";
+        return r;
+    }
+    std::map<std::string, Type> nameType;
+    std::map<std::string, int> bReg, sReg;
+    std::vector<bool> bUsed(16, false), sUsed(16, false);
+    sUsed[15] = true; // s15 is reserved as the constant-zero register for lowering-generated compares
+    auto assignName = [&](const std::string &name, Type ty) -> bool {
+        auto it = nameType.find(name);
+        if (it != nameType.end()) {
+            if (it->second != ty) { r.error = "lowering: value " + name + " has conflicting types"; return false; }
+            return true;
+        }
+        if (ty == Type::Void) { r.error = "lowering: void-typed value " + name; return false; }
+        if (ty == Type::BigInt) {
+            int k = -1;
+            for (int i = 0; i < 16; i++) if (!bUsed[i]) { k = i; break; }
+            if (k < 0) { r.error = "lowering: bigint register pressure exceeds 16"; return false; }
+            bUsed[k] = true; bReg[name] = k; nameType[name] = ty; return true;
+        }
+        if (ty == Type::I64 || ty == Type::Bool || ty == Type::Limb || ty == Type::Mem) {
+            int k = -1;
+            for (int i = 0; i < 15; i++) if (!sUsed[i]) { k = i; break; }
+            if (k < 0) { r.error = "lowering: scalar/mem/limb register pressure exceeds 15 (s15 reserved as zero)"; return false; }
+            sUsed[k] = true; sReg[name] = k; nameType[name] = ty; return true;
+        }
+        r.error = "lowering: unsupported value type for " + name;
+        return false;
+    };
+    for (const auto &p : fn.params) if (!assignName(p.name, p.type)) return r;
+    for (const auto &bl : fn.blocks)
+        for (const auto &p : bl.params) if (!assignName(p.name, p.type)) return r;
+    for (const auto &bl : fn.blocks)
+        for (const auto &in : bl.insts)
+            if (!in.result.empty() && !assignName(in.result, in.type)) return r;
+
+    std::vector<std::string> usedConsts;
+    auto noteConstUse = [&](const std::string &tok) {
+        if (!tok.empty() && tok[0] == '@' &&
+            std::find(usedConsts.begin(), usedConsts.end(), tok) == usedConsts.end())
+            usedConsts.push_back(tok);
+    };
+    for (const auto &bl : fn.blocks) {
+        for (const auto &in : bl.insts) {
+            for (const auto &a : in.args) noteConstUse(a);
+            for (const auto &t : in.targets)
+                for (const auto &a : t.args) noteConstUse(a);
+        }
+    }
+    for (const auto &cn : usedConsts) {
+        const ConstDecl *cd = nullptr;
+        for (const auto &c : m.consts) if (c.name == cn) cd = &c;
+        if (!cd) { r.error = "lowering: missing global constant " + cn; return r; }
+        if (!assignName(cn, cd->type)) return r;
+    }
+
+    gjisa::Module mod;
+    std::vector<std::string> asmLines;
+    auto emitInstr = [&](const gjisa::Instr &in, const std::string &txt) {
+        mod.code.push_back(in);
+        asmLines.push_back(txt);
+    };
+    auto emitConstS = [&](int d, uint64_t v) {
+        int idx = (int)mod.consts.size();
+        if (idx > 65535) { r.error = "lowering: constant pool exceeds 65536"; return; }
+        mod.consts.push_back((gjisa::u64)v);
+        gjisa::Instr in; in.op = gjisa::OP_LDI; in.x0 = (gjisa::u8)d; in.imm = (gjisa::u16)idx;
+        std::ostringstream t; t << "ldi s" << d << ", 0x" << std::hex << v << std::dec;
+        emitInstr(in, t.str());
+    };
+    auto emitBLoad = [&](int d, const std::string &lit) {
+        int idx = (int)mod.strs.size();
+        if (idx > 65535) { r.error = "lowering: string pool exceeds 65536"; return; }
+        mod.strs.push_back(lit);
+        gjisa::Instr in; in.op = gjisa::OP_BLD; in.x0 = (gjisa::u8)d; in.imm = (gjisa::u16)idx;
+        std::ostringstream t; t << "bld b" << d << ", \"" << lit << "\"";
+        emitInstr(in, t.str());
+    };
+    auto emitMovS = [&](int d, int s) {
+        if (d == s) return;
+        gjisa::Instr in; in.op = gjisa::OP_MOV; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)s;
+        std::ostringstream t; t << "mov s" << d << ", s" << s; emitInstr(in, t.str());
+    };
+    auto emitMovB = [&](int d, int s) {
+        if (d == s) return;
+        gjisa::Instr in; in.op = gjisa::OP_BMOV; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)s;
+        std::ostringstream t; t << "bmov b" << d << ", b" << s; emitInstr(in, t.str());
+    };
+    auto emitS3 = [&](gjisa::Op op, int d, int a, int b, const char *mn) {
+        gjisa::Instr in; in.op = (gjisa::u8)op; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)a; in.x2 = (gjisa::u8)b;
+        std::ostringstream t; t << mn << " s" << d << ", s" << a << ", s" << b; emitInstr(in, t.str());
+    };
+    auto emitB3 = [&](gjisa::Op op, int d, int a, int b, const char *mn) {
+        gjisa::Instr in; in.op = (gjisa::u8)op; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)a; in.x2 = (gjisa::u8)b;
+        std::ostringstream t; t << mn << " b" << d << ", b" << a << ", b" << b; emitInstr(in, t.str());
+    };
+    auto emitCmpS = [&](int a, int b) {
+        gjisa::Instr in; in.op = gjisa::OP_CMP; in.x0 = (gjisa::u8)a; in.x1 = (gjisa::u8)b;
+        std::ostringstream t; t << "cmp s" << a << ", s" << b; emitInstr(in, t.str());
+    };
+    auto error = [&](const std::string &msg) { if (r.error.empty()) r.error = msg; };
+
+    struct Fixup { size_t pc; std::string label; };
+    std::vector<Fixup> fixups;
+    std::map<std::string, size_t> labelPc;
+    int internalLabels = 0;
+    auto newLabel = [&]() { return std::string("$L") + std::to_string(internalLabels++); };
+    auto asmLabel = [](const std::string &lab) -> std::string {
+        std::string out = "L_";
+        for (char ch : lab) {
+            unsigned char uc = (unsigned char)ch;
+            if (isalnum(uc) || ch == '_') out.push_back(ch);
+            else out.push_back('_');
+        }
+        return out;
+    };
+    auto markLabel = [&](const std::string &lab) -> bool {
+        if (labelPc.count(lab)) { error("lowering: duplicate label " + lab); return false; }
+        labelPc[lab] = mod.code.size();
+        asmLines.push_back(asmLabel(lab) + ":");
+        return true;
+    };
+    auto jccName = [](gjisa::Op op) -> const char * {
+        switch (op) {
+            case gjisa::OP_JMP: return "jmp";
+            case gjisa::OP_JZ: return "jz";
+            case gjisa::OP_JNZ: return "jnz";
+            case gjisa::OP_JC: return "jc";
+            case gjisa::OP_JNC: return "jnc";
+            case gjisa::OP_JOK: return "jok";
+            case gjisa::OP_JNO: return "jno";
+            default: return "jmp";
+        }
+    };
+    auto emitJump = [&](gjisa::Op op, const std::string &label) {
+        gjisa::Instr in; in.op = (gjisa::u8)op; in.imm = 0;
+        size_t pc = mod.code.size();
+        emitInstr(in, std::string(jccName(op)) + " " + asmLabel(label));
+        fixups.push_back({pc, label});
+    };
+    auto pickFreeS = [&](int except) -> int {
+        for (int k = 0; k < 15; k++) if (!sUsed[k] && k != except) return k;
+        return -1;
+    };
+    auto findFreeB = [&]() -> int {
+        for (int k = 0; k < 16; k++) if (!bUsed[k]) return k;
+        return -1;
+    };
+
+    auto emitParallelCopies = [&](const std::vector<std::pair<int, int> > &pairsIn, bool isB) -> bool {
+        std::vector<std::pair<int, int> > cs;
+        for (const auto &p : pairsIn) if (p.first != p.second) cs.push_back(p);
+        int temp = -1;
+        while (!cs.empty()) {
+            bool progress = false;
+            for (size_t i = 0; i < cs.size(); i++) {
+                int d = cs[i].first;
+                bool isSrc = false;
+                for (size_t j = 0; j < cs.size(); j++) if (cs[j].second == d) { isSrc = true; break; }
+                if (!isSrc) {
+                    if (isB) emitMovB(d, cs[i].second); else emitMovS(d, cs[i].second);
+                    cs.erase(cs.begin() + (long)i);
+                    progress = true;
+                    break;
+                }
+            }
+            if (progress) continue;
+            if (temp < 0) temp = isB ? findFreeB() : pickFreeS(-1);
+            if (temp < 0) { error("lowering: parallel copy cycle requires a free temp register"); return false; }
+            int s0 = cs[0].second;
+            if (isB) emitMovB(temp, s0); else emitMovS(temp, s0);
+            for (auto &c : cs) if (c.second == s0) c.second = temp;
+        }
+        return true;
+    };
+
+    auto needB = [&](const std::string &tok, int &out) -> bool {
+        auto it = bReg.find(tok);
+        if (it == bReg.end()) { error("lowering: expected bigint value '" + tok + "'"); return false; }
+        out = it->second; return true;
+    };
+    auto needS = [&](const std::string &tok, int &out) -> bool {
+        auto it = sReg.find(tok);
+        if (it == sReg.end()) { error("lowering: expected scalar/limb/mem value '" + tok + "'"); return false; }
+        out = it->second; return true;
+    };
+
+    // ========================================================================
+    // B11: real NTT lowering for bigint.mul marked [ntt] [nttN<coeffN>].
+    // Emits a complete 5-prime NTT multiply in GJ-ISA bytecode:
+    //   BigInt -> heap limb array (BLOW/BSHR/MEMSTORE)
+    //   bit-reversal + iterative DIT forward NTT using OP_NTT_BUTTERFLY / OP_JNTT
+    //   pointwise multiply + inverse NTT + scaling
+    //   5-prime CRT (BigInt BMOD/BMUL/BADD/BSUB) + base-2^64 reassembly
+    // Modulus is in s15 (GJ-ISA NTT convention). All data arrays live in OP_MEMALLOC heap.
+    // ========================================================================
+    auto emitNttMul = [&](int dB, int srcA, int srcB, size_t NN, bool useJntt) -> bool {
+        if (NN < 2 || (NN & (NN - 1)) != 0 || NN > 65536) return false;
+        const uint64_t primes[5] = {998244353ULL, 1004535809ULL, 469762049ULL, 167772161ULL, 1224736769ULL};
+        const uint64_t N = (uint64_t)NN;
+        const uint64_t totalSlots = (2ULL + 5ULL) * N;
+        if (totalSlots > 1000000ULL) return false;
+        for (int k = 0; k < 5; k++)
+            if (((primes[k] - 1ULL) % N) != 0) return false;
+
+        std::vector<int> sb, ss;
+        for (int k = 0; k < 16; k++) if (!bUsed[k]) sb.push_back(k);
+        for (int k = 0; k < 15; k++) if (!sUsed[k]) ss.push_back(k);
+        if (sb.size() < 5 || ss.size() < 13) return false;
+        const int bX = sb[0], bM = sb[1], bPk = sb[2], bT1 = sb[3], bT2 = sb[4];
+        const int sH = ss[0], sN = ss[1], sOne = ss[2], sLen = ss[3], sHalf = ss[4];
+        const int sW = ss[5], sI = ss[6], sJ = ss[7], sP = ss[8], sQ = ss[9];
+        const int sU = ss[10], sV = ss[11], sSigns = ss[12];
+
+        auto eMZero = [&](int md) {
+            gjisa::Instr in; in.op = gjisa::OP_MZERO; in.x0 = (gjisa::u8)md;
+            emitInstr(in, "mzero m" + std::to_string(md));
+        };
+        auto eMSet = [&](int md, int sr) {
+            gjisa::Instr in; in.op = gjisa::OP_MSET; in.x0 = (gjisa::u8)md; in.x1 = (gjisa::u8)sr;
+            emitInstr(in, "mset m" + std::to_string(md) + ", s" + std::to_string(sr));
+        };
+        auto eMLow = [&](int sd, int mr) {
+            gjisa::Instr in; in.op = gjisa::OP_MLOW; in.x0 = (gjisa::u8)sd; in.x1 = (gjisa::u8)mr;
+            emitInstr(in, "mlow s" + std::to_string(sd) + ", m" + std::to_string(mr));
+        };
+        auto eMemAlloc = [&](int hd, int cnt) {
+            gjisa::Instr in; in.op = gjisa::OP_MEMALLOC; in.x0 = (gjisa::u8)hd; in.x1 = (gjisa::u8)cnt;
+            emitInstr(in, "memalloc s" + std::to_string(hd) + ", s" + std::to_string(cnt));
+        };
+        auto eMemLoad = [&](int dst, int h, int idx) {
+            gjisa::Instr in; in.op = gjisa::OP_MEMLOAD; in.x0 = (gjisa::u8)dst; in.x1 = (gjisa::u8)h; in.x2 = (gjisa::u8)idx;
+            emitInstr(in, "memload s" + std::to_string(dst) + ", s" + std::to_string(h) + ", s" + std::to_string(idx));
+        };
+        auto eMemStore = [&](int dst, int h, int idx, int val) {
+            gjisa::Instr in; in.op = gjisa::OP_MEMSTORE; in.x0 = (gjisa::u8)dst; in.x1 = (gjisa::u8)h;
+            in.x2 = (gjisa::u8)idx; in.x3 = (gjisa::u8)val;
+            emitInstr(in, "memstore s" + std::to_string(dst) + ", s" + std::to_string(h) + ", s" +
+                           std::to_string(idx) + ", s" + std::to_string(val));
+        };
+        auto eNtt = [&](int mx, int my, int mw) {
+            gjisa::Instr in; in.op = (gjisa::u8)(useJntt ? gjisa::OP_JNTT : gjisa::OP_NTT_BUTTERFLY);
+            in.x0 = (gjisa::u8)mx; in.x1 = (gjisa::u8)my; in.x2 = (gjisa::u8)mw;
+            emitInstr(in, std::string(useJntt ? "jntt" : "ntt_butterfly") + " m" + std::to_string(mx) +
+                           ", m" + std::to_string(my) + ", m" + std::to_string(mw));
+        };
+        auto eB3 = [&](gjisa::Op op, int d, int x, int y, const char *mn) {
+            gjisa::Instr in; in.op = (gjisa::u8)op; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)x; in.x2 = (gjisa::u8)y;
+            emitInstr(in, std::string(mn) + " b" + std::to_string(d) + ", b" + std::to_string(x) + ", b" + std::to_string(y));
+        };
+        auto eBMov = [&](int d, int x) {
+            if (d == x) return;
+            gjisa::Instr in; in.op = gjisa::OP_BMOV; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)x;
+            emitInstr(in, "bmov b" + std::to_string(d) + ", b" + std::to_string(x));
+        };
+        auto eBNeg = [&](int d, int x) {
+            gjisa::Instr in; in.op = gjisa::OP_BNEG; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)x;
+            emitInstr(in, "bneg b" + std::to_string(d) + ", b" + std::to_string(x));
+        };
+        auto eBFrom = [&](int d, int s) {
+            gjisa::Instr in; in.op = gjisa::OP_BFROM; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)s;
+            emitInstr(in, "bfrom b" + std::to_string(d) + ", s" + std::to_string(s));
+        };
+        auto eBShl = [&](int d, int x, int s) {
+            gjisa::Instr in; in.op = gjisa::OP_BSHL; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)x; in.x2 = (gjisa::u8)s;
+            emitInstr(in, "bshl b" + std::to_string(d) + ", b" + std::to_string(x) + ", s" + std::to_string(s));
+        };
+        auto eBCmp = [&](int sd, int x, int y) {
+            gjisa::Instr in; in.op = gjisa::OP_BCMP; in.x0 = (gjisa::u8)sd; in.x1 = (gjisa::u8)x; in.x2 = (gjisa::u8)y;
+            emitInstr(in, "bcmp s" + std::to_string(sd) + ", b" + std::to_string(x) + ", b" + std::to_string(y));
+        };
+        auto eBlow = [&](int sd, int bx) {
+            gjisa::Instr in; in.op = gjisa::OP_BLOW; in.x0 = (gjisa::u8)sd; in.x1 = (gjisa::u8)bx;
+            emitInstr(in, "blow s" + std::to_string(sd) + ", b" + std::to_string(bx));
+        };
+        auto eBshr = [&](int d, int x, int s) {
+            gjisa::Instr in; in.op = gjisa::OP_BSHR; in.x0 = (gjisa::u8)d; in.x1 = (gjisa::u8)x; in.x2 = (gjisa::u8)s;
+            emitInstr(in, "bshr b" + std::to_string(d) + ", b" + std::to_string(x) + ", s" + std::to_string(s));
+        };
+
+        emitConstS(sN, N);
+        emitConstS(sOne, 1);
+        emitConstS(sI, totalSlots);
+        eMemAlloc(sH, sI);
+        emitConstS(sSigns, 0);
+        emitBLoad(bT2, "0"); // bT2 is the runtime zero used by conversion loops
+
+        // Record operand signs (bit0=srcA, bit1=srcB) before taking magnitudes.
+        for (int which = 0; which < 2; which++) {
+            int src = (which == 0 ? srcA : srcB);
+            eBMov(bT1, src);
+            eBCmp(sV, bT1, bT2);
+            emitConstS(sJ, 63);
+            emitS3(gjisa::OP_SHR, sW, sV, sJ, "shr");
+            if (which == 0) emitMovS(sSigns, sW);
+            else {
+                emitS3(gjisa::OP_SHL, sV, sW, sOne, "shl");
+                emitS3(gjisa::OP_ADD, sSigns, sSigns, sV, "add");
+            }
+        }
+
+        auto emitConvert = [&](int src, int signBit, uint64_t base) -> bool {
+            eBMov(bT1, src);
+            if (signBit == 0) emitS3(gjisa::OP_AND, sV, sSigns, sOne, "and");
+            else {
+                emitS3(gjisa::OP_SHR, sV, sSigns, sOne, "shr");
+                emitS3(gjisa::OP_AND, sV, sV, sOne, "and");
+            }
+            std::string skip = newLabel();
+            emitJump(gjisa::OP_JZ, skip); // zf set by AND: zero => non-negative
+            eBNeg(bT1, bT1);
+            if (!markLabel(skip)) return false;
+            emitConstS(sI, base);
+            emitConstS(sJ, 64);
+            std::string loop = newLabel(), done = newLabel();
+            if (!markLabel(loop)) return false;
+            eBCmp(sV, bT1, bT2);
+            emitJump(gjisa::OP_JZ, done);
+            eBlow(sU, bT1);
+            eMemStore(sU, sH, sI, sU);
+            eBshr(bT1, bT1, sJ);
+            emitS3(gjisa::OP_ADD, sI, sI, sOne, "add");
+            emitJump(gjisa::OP_JMP, loop);
+            if (!markLabel(done)) return false;
+            // Each prime rewrites the NTT arrays in place; clear the slots past
+            // this operand's limb count so residues from the previous prime's
+            // inverse transform cannot leak into the next forward transform.
+            std::string tail = newLabel(), tailDone = newLabel();
+            emitConstS(sJ, base + N);
+            emitConstS(sW, 0);
+            if (!markLabel(tail)) return false;
+            emitS3(gjisa::OP_SUB, sQ, sJ, sI, "sub");
+            emitJump(gjisa::OP_JZ, tailDone);
+            eMemStore(sW, sH, sI, sW);
+            emitS3(gjisa::OP_ADD, sI, sI, sOne, "add");
+            emitJump(gjisa::OP_JMP, tail);
+            if (!markLabel(tailDone)) return false;
+            return true;
+        };
+
+        auto emitBitRev = [&](uint64_t base) -> bool {
+            std::string iloop = newLabel(), wloop = newLabel(), afterw = newLabel();
+            std::string noswap = newLabel(), done = newLabel();
+            emitConstS(sJ, 0);
+            emitConstS(sI, 1);
+            if (!markLabel(iloop)) return false;
+            emitCmpS(sI, sN);
+            emitJump(gjisa::OP_JNC, done);
+            emitConstS(sLen, N / 2);
+            if (!markLabel(wloop)) return false;
+            emitS3(gjisa::OP_AND, sU, sJ, sLen, "and");
+            emitJump(gjisa::OP_JZ, afterw);
+            emitS3(gjisa::OP_XOR, sJ, sJ, sLen, "xor");
+            emitS3(gjisa::OP_SHR, sLen, sLen, sOne, "shr");
+            emitJump(gjisa::OP_JMP, wloop);
+            if (!markLabel(afterw)) return false;
+            emitS3(gjisa::OP_XOR, sJ, sJ, sLen, "xor");
+            emitCmpS(sI, sJ);
+            emitJump(gjisa::OP_JNC, noswap);
+            if (base == 0) {
+                emitMovS(sP, sI);
+                emitMovS(sQ, sJ);
+            } else {
+                emitConstS(sV, base);
+                emitS3(gjisa::OP_ADD, sP, sI, sV, "add");
+                emitS3(gjisa::OP_ADD, sQ, sJ, sV, "add");
+            }
+            eMemLoad(sU, sH, sP);
+            eMemLoad(sV, sH, sQ);
+            eMemStore(sW, sH, sP, sV);
+            eMemStore(sW, sH, sQ, sU);
+            if (!markLabel(noswap)) return false;
+            emitS3(gjisa::OP_ADD, sI, sI, sOne, "add");
+            emitJump(gjisa::OP_JMP, iloop);
+            if (!markLabel(done)) return false;
+            return true;
+        };
+
+        auto emitTransform = [&](uint64_t base, uint64_t root, uint64_t p) -> bool {
+            int stages = 0;
+            for (uint64_t t = N; t > 1; t >>= 1) stages++;
+            for (int st = 0; st < stages; st++) {
+                uint64_t len = 2ULL << st;
+                uint64_t half = len >> 1;
+                uint64_t wlen = nttPowModU64(root, N / len, p);
+                emitConstS(sLen, len);
+                emitConstS(sHalf, half);
+                emitConstS(sW, wlen);
+                eMSet(3, sW); // m3 holds per-stage wlen
+                emitConstS(sI, 0);
+                std::string block = newLabel(), inner = newLabel(), innerDone = newLabel(), stageDone = newLabel();
+                if (!markLabel(block)) return false;
+                emitCmpS(sI, sN);
+                emitJump(gjisa::OP_JNC, stageDone);
+                emitConstS(sJ, 0);
+                emitConstS(sW, 1);
+                if (!markLabel(inner)) return false;
+                emitCmpS(sJ, sHalf);
+                emitJump(gjisa::OP_JNC, innerDone);
+                emitS3(gjisa::OP_ADD, sP, sI, sJ, "add");
+                if (base != 0) emitS3(gjisa::OP_ADD, sP, sP, sN, "add");
+                emitS3(gjisa::OP_ADD, sQ, sP, sHalf, "add");
+                eMemLoad(sU, sH, sP);
+                eMemLoad(sV, sH, sQ);
+                eMSet(0, sU); eMSet(1, sV); eMSet(2, sW);
+                eNtt(0, 1, 2);
+                eMLow(sU, 0); eMLow(sV, 1);
+                eMemStore(sU, sH, sP, sU);
+                eMemStore(sU, sH, sQ, sV);
+                // w = w * wlen mod p via butterfly(0, w, wlen)
+                eMZero(0); eMSet(1, sW);
+                eNtt(0, 1, 3);
+                eMLow(sW, 0);
+                emitS3(gjisa::OP_ADD, sJ, sJ, sOne, "add");
+                emitJump(gjisa::OP_JMP, inner);
+                if (!markLabel(innerDone)) return false;
+                emitS3(gjisa::OP_ADD, sI, sI, sLen, "add");
+                emitJump(gjisa::OP_JMP, block);
+                if (!markLabel(stageDone)) return false;
+            }
+            return true;
+        };
+
+        uint64_t roots[5], invRoots[5], invNs[5], crtInv[5];
+        for (int k = 0; k < 5; k++) {
+            uint64_t p = primes[k];
+            roots[k] = nttPowModU64(3ULL, (p - 1ULL) / N, p);
+            invRoots[k] = nttPowModU64(roots[k], p - 2ULL, p);
+            invNs[k] = nttPowModU64(N % p, p - 2ULL, p);
+            uint64_t mm = 1;
+            for (int j = 0; j < k; j++) mm = nttMulModU64(mm, primes[j], p);
+            crtInv[k] = (k == 0 ? 0 : nttPowModU64(mm, p - 2ULL, p));
+        }
+
+        for (int k = 0; k < 5; k++) {
+            uint64_t p = primes[k];
+            emitConstS(15, p); // GJ-ISA NTT modulus register
+            if (!emitConvert(srcA, 0, 0)) return false;
+            if (!emitConvert(srcB, 1, N)) return false;
+            if (!emitBitRev(0)) return false;
+            if (!emitBitRev(N)) return false;
+            if (!emitTransform(0, roots[k], p)) return false;
+            if (!emitTransform(N, roots[k], p)) return false;
+            // pointwise multiply: A[i] = A[i] * B[i] mod p
+            {
+                emitConstS(sI, 0);
+                std::string loop = newLabel(), done = newLabel();
+                if (!markLabel(loop)) return false;
+                emitCmpS(sI, sN);
+                emitJump(gjisa::OP_JNC, done);
+                eMemLoad(sU, sH, sI);
+                emitS3(gjisa::OP_ADD, sP, sI, sN, "add");
+                eMemLoad(sV, sH, sP);
+                eMZero(0); eMSet(1, sU); eMSet(2, sV);
+                eNtt(0, 1, 2);
+                eMLow(sU, 0);
+                eMemStore(sU, sH, sI, sU);
+                emitS3(gjisa::OP_ADD, sI, sI, sOne, "add");
+                emitJump(gjisa::OP_JMP, loop);
+                if (!markLabel(done)) return false;
+            }
+            if (!emitBitRev(0)) return false;
+            if (!emitTransform(0, invRoots[k], p)) return false;
+            // scale by N^{-1} and copy to residue slot base (2+k)*N
+            {
+                emitConstS(sHalf, invNs[k]);
+                emitConstS(sI, 0);
+                std::string loop = newLabel(), done = newLabel();
+                if (!markLabel(loop)) return false;
+                emitCmpS(sI, sN);
+                emitJump(gjisa::OP_JNC, done);
+                eMemLoad(sU, sH, sI);
+                eMZero(0); eMSet(1, sU); eMSet(2, sHalf);
+                eNtt(0, 1, 2);
+                eMLow(sU, 0);
+                emitConstS(sP, (uint64_t)(2 + k) * N);
+                emitS3(gjisa::OP_ADD, sP, sP, sI, "add");
+                eMemStore(sU, sH, sP, sU);
+                emitS3(gjisa::OP_ADD, sI, sI, sOne, "add");
+                emitJump(gjisa::OP_JMP, loop);
+                if (!markLabel(done)) return false;
+            }
+        }
+
+        // CRT reconstruction + base-2^64 reassembly, coefficients from N-1 down to 0.
+        emitBLoad(dB, "0"); // result accumulator
+        emitConstS(sW, 64);
+        emitConstS(sHalf, 0); // zero for index termination test
+        emitConstS(sI, N - 1);
+        std::string crtLoop = newLabel(), crtDone = newLabel();
+        if (!markLabel(crtLoop)) return false;
+        emitConstS(sJ, 2ULL * N);
+        emitS3(gjisa::OP_ADD, sQ, sI, sJ, "add");
+        eMemLoad(sU, sH, sQ);
+        eBFrom(bX, sU);
+        emitBLoad(bM, std::to_string(primes[0]));
+        for (int k = 1; k < 5; k++) {
+            emitS3(gjisa::OP_ADD, sQ, sQ, sN, "add");
+            eMemLoad(sU, sH, sQ);
+            eBFrom(bT1, sU);
+            emitBLoad(bPk, std::to_string(primes[k]));
+            eB3(gjisa::OP_BMOD, bT2, bX, bPk, "bmod");
+            eB3(gjisa::OP_BADD, bT1, bT1, bPk, "badd");
+            eB3(gjisa::OP_BSUB, bT1, bT1, bT2, "bsub");
+            eB3(gjisa::OP_BMOD, bT1, bT1, bPk, "bmod");
+            emitBLoad(bT2, std::to_string(crtInv[k]));
+            eB3(gjisa::OP_BMUL, bT1, bT1, bT2, "bmul");
+            eB3(gjisa::OP_BMOD, bT1, bT1, bPk, "bmod");
+            eB3(gjisa::OP_BMUL, bT2, bM, bT1, "bmul");
+            eB3(gjisa::OP_BADD, bX, bX, bT2, "badd");
+            eB3(gjisa::OP_BMUL, bM, bM, bPk, "bmul");
+        }
+        eBShl(dB, dB, sW);
+        eB3(gjisa::OP_BADD, dB, dB, bX, "badd");
+        emitCmpS(sI, sHalf);
+        emitJump(gjisa::OP_JZ, crtDone);
+        emitS3(gjisa::OP_SUB, sI, sI, sOne, "sub");
+        emitJump(gjisa::OP_JMP, crtLoop);
+        if (!markLabel(crtDone)) return false;
+        // Apply product sign = signA xor signB.
+        emitS3(gjisa::OP_SHR, sJ, sSigns, sOne, "shr");
+        emitS3(gjisa::OP_XOR, sJ, sSigns, sJ, "xor");
+        emitS3(gjisa::OP_AND, sJ, sJ, sOne, "and");
+        std::string posDone = newLabel();
+        emitJump(gjisa::OP_JZ, posDone);
+        eBNeg(dB, dB);
+        if (!markLabel(posDone)) return false;
+        return true;
+    };
+
+    // Materialize entry parameters as constants in their assigned registers.
+    for (size_t i = 0; i < fn.params.size(); i++) {
+        const Param &p = fn.params[i];
+        const Value &av = args[i];
+        if (av.type != p.type) {
+            r.error = "lowering: argument type mismatch for " + p.name;
+            return r;
+        }
+        if (p.type == Type::BigInt) {
+            int d = bReg[p.name]; emitBLoad(d, av.bi.toDec());
+        } else if (p.type == Type::I64) {
+            int d = sReg[p.name]; emitConstS(d, (uint64_t)av.i64);
+        } else if (p.type == Type::Bool) {
+            int d = sReg[p.name]; emitConstS(d, av.b ? 1ULL : 0ULL);
+        } else if (p.type == Type::Limb) {
+            int d = sReg[p.name]; emitConstS(d, lowLimb(av.bi));
+        } else {
+            r.error = "lowering: mem-valued function parameters are not supported";
+            return r;
+        }
+    }
+    // Materialize global constants used by this function.
+    for (const auto &cn : usedConsts) {
+        const ConstDecl *cd = nullptr;
+        for (const auto &c : m.consts) if (c.name == cn) cd = &c;
+        if (!cd) { r.error = "lowering: missing global constant " + cn; return r; }
+        if (cd->type == Type::BigInt) {
+            emitBLoad(bReg[cn], cd->literal);
+        } else if (cd->type == Type::I64) {
+            emitConstS(sReg[cn], (uint64_t)parseI64Literal(cd->literal));
+        } else if (cd->type == Type::Bool) {
+            emitConstS(sReg[cn], (cd->literal == "true" || cd->literal == "1") ? 1ULL : 0ULL);
+        } else if (cd->type == Type::Limb) {
+            emitConstS(sReg[cn], lowLimb(BigInt(cd->literal)));
+        } else {
+            r.error = "lowering: global constant type unsupported for " + cn;
+            return r;
+        }
+    }
+
+    std::map<std::string, const Block *> blockMap;
+    for (const auto &bl : fn.blocks) blockMap[bl.label] = &bl;
+
+    auto emitEdgeCopies = [&](const Block &target, const BlockRef &ref) -> bool {
+        if (ref.args.size() != target.params.size()) {
+            error("lowering: block argument count mismatch at " + target.label);
+            return false;
+        }
+        std::vector<std::pair<int, int> > bcp, scp;
+        for (size_t i = 0; i < target.params.size(); i++) {
+            const std::string &pn = target.params[i].name;
+            const std::string &srcTok = ref.args[i];
+            Type ty = target.params[i].type;
+            if (ty == Type::BigInt) {
+                int d, s;
+                if (!needB(pn, d) || !needB(srcTok, s)) return false;
+                bcp.push_back({d, s});
+            } else if (ty == Type::I64 || ty == Type::Bool || ty == Type::Limb || ty == Type::Mem) {
+                int d, s;
+                if (!needS(pn, d) || !needS(srcTok, s)) return false;
+                scp.push_back({d, s});
+            } else {
+                error("lowering: unsupported block parameter type for " + pn);
+                return false;
+            }
+        }
+        if (!emitParallelCopies(bcp, true)) return false;
+        if (!emitParallelCopies(scp, false)) return false;
+        return true;
+    };
+
+    for (const auto &bl : fn.blocks) {
+        if (!markLabel(bl.label)) return r;
+        for (const auto &in : bl.insts) {
+            if (in.op == "ret") {
+                if (in.args.empty()) {
+                    gjisa::Instr h; h.op = gjisa::OP_HALT; emitInstr(h, "halt");
+                } else if (fn.ret == Type::BigInt) {
+                    int a; if (!needB(in.args[0], a)) return r;
+                    emitMovB(0, a);
+                    gjisa::Instr h; h.op = gjisa::OP_HALT; emitInstr(h, "halt");
+                } else if (fn.ret == Type::I64 || fn.ret == Type::Bool || fn.ret == Type::Limb) {
+                    int a; if (!needS(in.args[0], a)) return r;
+                    emitMovS(0, a);
+                    gjisa::Instr h; h.op = gjisa::OP_HALT; emitInstr(h, "halt");
+                } else {
+                    r.error = "lowering: unsupported entry return type";
+                    return r;
+                }
+                break;
+            }
+            if (in.op == "br") {
+                if (in.targets.size() == 1) {
+                    const BlockRef &ref = in.targets[0];
+                    auto it = blockMap.find(ref.label);
+                    if (it == blockMap.end()) { r.error = "lowering: unknown block " + ref.label; return r; }
+                    if (!emitEdgeCopies(*it->second, ref)) return r;
+                    emitJump(gjisa::OP_JMP, ref.label);
+                } else if (in.targets.size() == 2) {
+                    if (in.args.empty()) { r.error = "lowering: conditional br missing condition"; return r; }
+                    int c; if (!needS(in.args[0], c)) return r;
+                    for (const auto &ref : in.targets)
+                        if (blockMap.find(ref.label) == blockMap.end()) { r.error = "lowering: unknown block " + ref.label; return r; }
+                    int z = pickFreeS(c);
+                    if (z < 0) { r.error = "lowering: no free scalar register for branch condition compare"; return r; }
+                    emitConstS(z, 0);
+                    emitCmpS(c, z);
+                    std::string falseLab = newLabel();
+                    emitJump(gjisa::OP_JZ, falseLab);
+                    if (!emitEdgeCopies(*blockMap[in.targets[0].label], in.targets[0])) return r;
+                    emitJump(gjisa::OP_JMP, in.targets[0].label);
+                    if (!markLabel(falseLab)) return r;
+                    if (!emitEdgeCopies(*blockMap[in.targets[1].label], in.targets[1])) return r;
+                    emitJump(gjisa::OP_JMP, in.targets[1].label);
+                } else {
+                    r.error = "lowering: br expects 1 or 2 targets";
+                    return r;
+                }
+                break;
+            }
+            int dS = -1, dB = -1;
+            if (!in.result.empty()) {
+                auto it = nameType.find(in.result);
+                if (it == nameType.end()) { r.error = "lowering: missing result type for " + in.result; return r; }
+                if (it->second == Type::BigInt) dB = bReg[in.result];
+                else dS = sReg[in.result];
+            }
+            if (in.op == "i64.const") {
+                emitConstS(dS, (uint64_t)parseI64Literal(in.args.at(0)));
+                continue;
+            }
+            if (in.op == "bool.const") {
+                std::string lit = in.args.at(0);
+                emitConstS(dS, (lit == "true" || lit == "1") ? 1ULL : 0ULL);
+                continue;
+            }
+            if (in.op == "bigint.const") { emitBLoad(dB, in.args.at(0)); continue; }
+            if (in.op == "limb.const") { emitConstS(dS, lowLimb(BigInt(in.args.at(0)))); continue; }
+            if (in.op == "limb.from_bigint") {
+                int a; if (!needB(in.args.at(0), a)) return r;
+                gjisa::Instr ins; ins.op = gjisa::OP_BLOW; ins.x0 = (gjisa::u8)dS; ins.x1 = (gjisa::u8)a;
+                std::ostringstream t; t << "blow s" << dS << ", b" << a; emitInstr(ins, t.str()); continue;
+            }
+            if (in.op == "bigint.from_limb") {
+                int a; if (!needS(in.args.at(0), a)) return r;
+                gjisa::Instr ins; ins.op = gjisa::OP_BFROM; ins.x0 = (gjisa::u8)dB; ins.x1 = (gjisa::u8)a;
+                std::ostringstream t; t << "bfrom b" << dB << ", s" << a; emitInstr(ins, t.str()); continue;
+            }
+            if (in.op == "mem.alloc") {
+                int n; if (!needS(in.args.at(0), n)) return r;
+                gjisa::Instr ins; ins.op = gjisa::OP_MEMALLOC; ins.x0 = (gjisa::u8)dS; ins.x1 = (gjisa::u8)n;
+                std::ostringstream t; t << "memalloc s" << dS << ", s" << n; emitInstr(ins, t.str()); continue;
+            }
+            if (in.op == "mem.load" || in.op == "mem.store") {
+                int mv, iv; if (!needS(in.args.at(0), mv) || !needS(in.args.at(1), iv)) return r;
+                if (in.op == "mem.load") {
+                    gjisa::Instr ins; ins.op = gjisa::OP_MEMLOAD; ins.x0 = (gjisa::u8)dS; ins.x1 = (gjisa::u8)mv; ins.x2 = (gjisa::u8)iv;
+                    std::ostringstream t; t << "memload s" << dS << ", s" << mv << ", s" << iv; emitInstr(ins, t.str());
+                } else {
+                    int v; if (!needS(in.args.at(2), v)) return r;
+                    gjisa::Instr ins; ins.op = gjisa::OP_MEMSTORE; ins.x0 = (gjisa::u8)dS;
+                    ins.x1 = (gjisa::u8)mv; ins.x2 = (gjisa::u8)iv; ins.x3 = (gjisa::u8)v;
+                    std::ostringstream t; t << "memstore s" << dS << ", s" << mv << ", s" << iv << ", s" << v; emitInstr(ins, t.str());
+                }
+                continue;
+            }
+            if (in.op == "limb.add" || in.op == "limb.sub" || in.op == "limb.mul" || in.op == "limb.xor") {
+                int a, b; if (!needS(in.args.at(0), a) || !needS(in.args.at(1), b)) return r;
+                if (in.op == "limb.add") emitS3(gjisa::OP_ADD, dS, a, b, "add");
+                else if (in.op == "limb.sub") emitS3(gjisa::OP_SUB, dS, a, b, "sub");
+                else if (in.op == "limb.mul") emitS3(gjisa::OP_MUL, dS, a, b, "mul");
+                else emitS3(gjisa::OP_XOR, dS, a, b, "xor");
+                continue;
+            }
+            if (in.op == "i64.add" || in.op == "i64.sub" || in.op == "i64.mul" ||
+                in.op == "i64.and" || in.op == "i64.or" || in.op == "i64.xor" ||
+                in.op == "i64.shl" || in.op == "i64.shr") {
+                int a, b; if (!needS(in.args.at(0), a) || !needS(in.args.at(1), b)) return r;
+                if (in.op == "i64.add") emitS3(gjisa::OP_ADD, dS, a, b, "add");
+                else if (in.op == "i64.sub") emitS3(gjisa::OP_SUB, dS, a, b, "sub");
+                else if (in.op == "i64.mul") emitS3(gjisa::OP_MUL, dS, a, b, "mul");
+                else if (in.op == "i64.and") emitS3(gjisa::OP_AND, dS, a, b, "and");
+                else if (in.op == "i64.or") emitS3(gjisa::OP_OR, dS, a, b, "or");
+                else if (in.op == "i64.xor") emitS3(gjisa::OP_XOR, dS, a, b, "xor");
+                else if (in.op == "i64.shl") emitS3(gjisa::OP_SHL, dS, a, b, "shl");
+                else emitS3(gjisa::OP_SHR, dS, a, b, "shr");
+                continue;
+            }
+            if (in.op == "i64.div" || in.op == "i64.mod") {
+                int a, b; if (!needS(in.args.at(0), a) || !needS(in.args.at(1), b)) return r;
+                int t = pickFreeS(-1);
+                if (t < 0) { r.error = "lowering: scalar register pressure leaves no temp for i64.div/mod"; return r; }
+                gjisa::Instr ins; ins.op = gjisa::OP_UDIVMOD;
+                ins.x0 = (gjisa::u8)(in.op == "i64.div" ? dS : t);
+                ins.x1 = (gjisa::u8)(in.op == "i64.mod" ? dS : t);
+                ins.x2 = (gjisa::u8)a; ins.x3 = (gjisa::u8)b;
+                std::ostringstream txt; txt << "udivmod s" << (int)ins.x0 << ", s" << (int)ins.x1 << ", s" << a << ", s" << b;
+                emitInstr(ins, txt.str());
+                r.notes.push_back(in.op + " lowered via unsigned udivmod; negative operands follow GJ-ISA unsigned semantics");
+                continue;
+            }
+            if (in.op == "i64.eq" || in.op == "i64.lt") {
+                int a, b; if (!needS(in.args.at(0), a) || !needS(in.args.at(1), b)) return r;
+                std::string done = newLabel();
+                if (in.op == "i64.eq") {
+                    emitCmpS(a, b);
+                    emitConstS(dS, 0);
+                    emitJump(gjisa::OP_JNZ, done);
+                    emitConstS(dS, 1);
+                } else {
+                    // Signed less-than: flip sign bits, then compare as unsigned.
+                    int t = pickFreeS(-1);
+                    if (t < 0) { r.error = "lowering: scalar register pressure leaves no temp for i64.lt"; return r; }
+                    const uint64_t sign = 0x8000000000000000ULL;
+                    emitConstS(t, sign);
+                    emitS3(gjisa::OP_XOR, dS, a, t, "xor");
+                    emitConstS(t, sign);
+                    emitS3(gjisa::OP_XOR, t, b, t, "xor");
+                    emitCmpS(dS, t);
+                    emitConstS(dS, 0);
+                    emitJump(gjisa::OP_JNC, done);
+                    emitConstS(dS, 1);
+                }
+                if (!markLabel(done)) return r;
+                continue;
+            }
+            if (in.op == "bool.not") {
+                int a; if (!needS(in.args.at(0), a)) return r;
+                emitConstS(dS, 1);
+                emitS3(gjisa::OP_SUB, dS, dS, a, "sub");
+                continue;
+            }
+            if (in.op == "bool.and" || in.op == "bool.or" || in.op == "bool.xor") {
+                int a, b; if (!needS(in.args.at(0), a) || !needS(in.args.at(1), b)) return r;
+                if (in.op == "bool.and") {
+                    emitS3(gjisa::OP_MUL, dS, a, b, "mul");
+                } else if (in.op == "bool.or") {
+                    std::string done = newLabel();
+                    emitS3(gjisa::OP_ADD, dS, a, b, "add");
+                    emitCmpS(dS, 15);
+                    emitJump(gjisa::OP_JZ, done);
+                    emitConstS(dS, 1);
+                    if (!markLabel(done)) return r;
+                } else {
+                    std::string done = newLabel();
+                    emitConstS(dS, 0);
+                    emitCmpS(a, b);
+                    emitJump(gjisa::OP_JZ, done);
+                    emitConstS(dS, 1);
+                    if (!markLabel(done)) return r;
+                }
+                continue;
+            }
+            if (in.op == "bigint.mul" && hasAttr(in, "ntt")) {
+                int a, b; if (!needB(in.args.at(0), a) || !needB(in.args.at(1), b)) return r;
+                size_t NN = 0; bool hasN = false;
+                for (const auto &at : in.attrs) {
+                    if (at.rfind("nttN", 0) == 0 && at.size() > 4) {
+                        try { NN = (size_t)std::stoull(at.substr(4)); hasN = true; } catch (...) { hasN = false; }
+                    }
+                }
+                bool useJ = hasAttr(in, "ntt-jntt");
+                if (hasN && emitNttMul(dB, a, b, NN, useJ)) {
+                    r.notes.push_back(in.result + ": bigint.mul lowered to real 5-prime NTT network (N=" +
+                                      std::to_string(NN) + ", " + (useJ ? "OP_JNTT" : "OP_NTT_BUTTERFLY") +
+                                      " butterflies + heap bit-reversal + CRT)" +
+                                      (hasAttr(in, "parallel") ? "; parallel annotation is metadata only" : ""));
+                    continue;
+                }
+                r.notes.push_back(in.result + ": NTT lowering unavailable (temp pressure or bad nttN attr); fallback to OP_BMUL");
+                emitB3(gjisa::OP_BMUL, dB, a, b, "bmul");
+                continue;
+            }
+            if (in.op == "bigint.add" || in.op == "bigint.sub" || in.op == "bigint.mul" ||
+                in.op == "bigint.div" || in.op == "bigint.mod" || in.op == "bigint.gcd") {
+                int a, b; if (!needB(in.args.at(0), a) || !needB(in.args.at(1), b)) return r;
+                if (in.op == "bigint.add") emitB3(gjisa::OP_BADD, dB, a, b, "badd");
+                else if (in.op == "bigint.sub") emitB3(gjisa::OP_BSUB, dB, a, b, "bsub");
+                else if (in.op == "bigint.mul") {
+                    emitB3(gjisa::OP_BMUL, dB, a, b, "bmul");
+                    if (hasAttr(in, "parallel")) r.notes.push_back("parallel attr on " + in.result + " ignored by serial lowering (bmul)");
+                }
+                else if (in.op == "bigint.div") emitB3(gjisa::OP_BDIV, dB, a, b, "bdiv");
+                else if (in.op == "bigint.mod") emitB3(gjisa::OP_BMOD, dB, a, b, "bmod");
+                else emitB3(gjisa::OP_BGCD, dB, a, b, "bgcd");
+                continue;
+            }
+            if (in.op == "bigint.add_chain") {
+                std::vector<int> br;
+                for (const auto &a : in.args) { int x; if (!needB(a, x)) return r; br.push_back(x); }
+                if (br.empty()) { r.error = "lowering: add_chain requires at least one operand"; return r; }
+                size_t consumed = 1;
+                if (br.size() >= 3) {
+                    gjisa::Instr ad3; ad3.op = gjisa::OP_BADD3; ad3.x0 = (gjisa::u8)dB;
+                    ad3.x1 = (gjisa::u8)br[0]; ad3.x2 = (gjisa::u8)br[1]; ad3.x3 = (gjisa::u8)br[2];
+                    std::ostringstream t; t << "badd3 b" << dB << ", b" << br[0] << ", b" << br[1] << ", b" << br[2];
+                    emitInstr(ad3, t.str()); consumed = 3;
+                } else {
+                    emitMovB(dB, br[0]);
+                }
+                for (size_t k = consumed; k < br.size(); k++) emitB3(gjisa::OP_BADD, dB, dB, br[k], "badd");
+                r.notes.push_back("add_chain(" + std::to_string(br.size()) + " operands) lowered to " +
+                                  std::to_string(1 + br.size() - consumed) + " code instr");
+                continue;
+            }
+            if (in.op == "bigint.mont_mul") {
+                int a, b, mm; if (!needB(in.args.at(0), a) || !needB(in.args.at(1), b) || !needB(in.args.at(2), mm)) return r;
+                gjisa::Instr ins; ins.op = gjisa::OP_BMONT; ins.x0 = (gjisa::u8)dB;
+                ins.x1 = (gjisa::u8)a; ins.x2 = (gjisa::u8)b; ins.x3 = (gjisa::u8)mm;
+                std::ostringstream t; t << "bmont b" << dB << ", b" << a << ", b" << b << ", b" << mm;
+                emitInstr(ins, t.str());
+                r.notes.push_back(in.result + ": bigint.mont_mul lowered to standalone GJ-ISA OP_BMONT (bmont)");
+                continue;
+            }
+            if (in.op == "bigint.powmod" || in.op == "bigint.mont_powmod") {
+                int a, b, mm; if (!needB(in.args.at(0), a) || !needB(in.args.at(1), b) || !needB(in.args.at(2), mm)) return r;
+                gjisa::Instr ins; ins.op = gjisa::OP_BPOWMOD; ins.x0 = (gjisa::u8)dB;
+                ins.x1 = (gjisa::u8)a; ins.x2 = (gjisa::u8)b; ins.x3 = (gjisa::u8)mm;
+                std::ostringstream t; t << "bpowmod b" << dB << ", b" << a << ", b" << b << ", b" << mm;
+                emitInstr(ins, t.str());
+                if (in.op == "bigint.mont_powmod") {
+                    std::string why = hasAttr(in, "mont-combo") ? "mont-combo" : "mont-hw-marked";
+                    r.notes.push_back(in.result + ": montgomery marked (" + why +
+                                      "); no dedicated OP_MONT in v0.3 L3; combo lowering=bpowmod");
+                }
+                continue;
+            }
+            if (in.op == "bigint.neg") {
+                int a; if (!needB(in.args.at(0), a)) return r;
+                gjisa::Instr ins; ins.op = gjisa::OP_BNEG; ins.x0 = (gjisa::u8)dB; ins.x1 = (gjisa::u8)a;
+                std::ostringstream t; t << "bneg b" << dB << ", b" << a; emitInstr(ins, t.str()); continue;
+            }
+            if (in.op == "bigint.shl" || in.op == "bigint.shr") {
+                int a, k; if (!needB(in.args.at(0), a) || !needS(in.args.at(1), k)) return r;
+                gjisa::Instr ins; ins.op = (gjisa::u8)(in.op == "bigint.shl" ? gjisa::OP_BSHL : gjisa::OP_BSHR);
+                ins.x0 = (gjisa::u8)dB; ins.x1 = (gjisa::u8)a; ins.x2 = (gjisa::u8)k;
+                std::ostringstream t; t << (in.op == "bigint.shl" ? "bshl" : "bshr") << " b" << dB << ", b" << a << ", s" << k;
+                emitInstr(ins, t.str()); continue;
+            }
+            if (in.op == "bigint.cmp") {
+                int a, b; if (!needB(in.args.at(0), a) || !needB(in.args.at(1), b)) return r;
+                gjisa::Instr ins; ins.op = gjisa::OP_BCMP; ins.x0 = (gjisa::u8)dS; ins.x1 = (gjisa::u8)a; ins.x2 = (gjisa::u8)b;
+                std::ostringstream t; t << "bcmp s" << dS << ", b" << a << ", b" << b; emitInstr(ins, t.str()); continue;
+            }
+            r.error = "lowering: unsupported op '" + in.op + "' in general CFG lowering";
+            return r;
+        }
+    }
+
+    for (const auto &fx : fixups) {
+        auto it = labelPc.find(fx.label);
+        if (it == labelPc.end()) { r.error = "lowering: unresolved label " + fx.label; return r; }
+        if (it->second > 65535) { r.error = "lowering: jump target out of 16-bit range for " + fx.label; return r; }
+        mod.code[fx.pc].imm = (gjisa::u16)it->second;
+    }
+    std::string verr2 = gjisa::verifyModule(mod);
+    if (!verr2.empty()) { r.error = "lowering: emitted GJ-ISA failed verifyModule: " + verr2; return r; }
+    std::ostringstream asmOut;
+    for (const auto &l : asmLines) asmOut << l << "\n";
+    r.asmText = asmOut.str();
+    r.mod = mod;
+    r.ok = true;
+    return r;
+}
+
+inline LowerResult lowerModule(const Module &m, const std::string &entry = "main",
+                               const std::vector<Value> &args = {}) {
     LowerResult r;
     std::string verr = verifyModule(m);
     if (!verr.empty()) { r.error = "lowering: input IR failed verification: " + verr; return r; }
@@ -1559,12 +2585,21 @@ inline LowerResult lowerModule(const Module &m, const std::string &entry = "main
     std::string want = withSigil(entry, '@');
     for (const auto &f : m.funcs) if (f.name == want) fn = &f;
     if (!fn) { r.error = "lowering: entry function not found: " + want; return r; }
-    if (!fn->params.empty()) { r.error = "lowering: function parameters are not supported in naive lowering (no runtime arg ABI)"; return r; }
-    if (fn->ret != Type::BigInt) { r.error = "lowering: entry function must return bigint"; return r; }
-    if (fn->blocks.size() != 1) {
-        r.error = "lowering: naive lowering supports single-block functions only (multi-block control flow not lowered in v0.3 prototype)";
-        return r;
+    bool oldPath = fn->params.empty() && fn->blocks.size() == 1 && fn->ret == Type::BigInt;
+    if (oldPath) {
+        for (const auto &in : fn->blocks[0].insts) {
+            if (in.op == "bigint.mul" && hasAttr(in, "ntt")) { oldPath = false; break; }
+            const std::string &op = in.op;
+            bool ok = op == "ret" || op == "i64.const" || op == "bigint.const" || op == "bigint.add_chain" ||
+                      op == "bigint.add" || op == "bigint.sub" || op == "bigint.mul" || op == "bigint.div" ||
+                      op == "bigint.mod" || op == "bigint.gcd" || op == "bigint.mont_mul" ||
+                      op == "bigint.powmod" || op == "bigint.mont_powmod" || op == "bigint.neg" ||
+                      op == "bigint.shl" || op == "bigint.shr" || op == "bigint.cmp";
+            if (!ok) { oldPath = false; break; }
+        }
     }
+    if (!oldPath) return lowerModuleCFG(m, *fn, args);
+    if (!args.empty()) { r.error = "lowering: arguments supplied but entry function has no parameters"; return r; }
     const Block &b = fn->blocks[0];
     // Last-use analysis over this block.
     std::map<std::string, int> lastUse;
@@ -1736,7 +2771,19 @@ inline LowerResult lowerModule(const Module &m, const std::string &entry = "main
             bMap[in.result] = d;
             continue;
         }
-        if (in.op == "bigint.powmod" || in.op == "bigint.mont_powmod") {
+        if (in.op == "bigint.mont_mul") {
+            auto it1 = bMap.find(in.args[0]), it2 = bMap.find(in.args[1]), it3 = bMap.find(in.args[2]);
+            if (it1 == bMap.end() || it2 == bMap.end() || it3 == bMap.end()) { r.error = "lowering: mont_mul operands must be bigint"; return r; }
+            int a = it1->second, bb = it2->second, mm = it3->second;
+            releaseDead(in, (int)i);
+            int d = allocB(); if (d < 0) { r.error = "lowering: bigint register pressure exceeds 16"; return r; }
+            gjisa::Instr ins; ins.op = gjisa::OP_BMONT; ins.x0 = (gjisa::u8)d; ins.x1 = (gjisa::u8)a; ins.x2 = (gjisa::u8)bb; ins.x3 = (gjisa::u8)mm;
+            std::ostringstream t; t << "bmont b" << d << ", b" << a << ", b" << bb << ", b" << mm;
+            emit(ins, t.str());
+            r.notes.push_back(in.result + ": bigint.mont_mul lowered to standalone GJ-ISA OP_BMONT (bmont)");
+            bMap[in.result] = d;
+            continue;
+        }        if (in.op == "bigint.powmod" || in.op == "bigint.mont_powmod") {
             auto it1 = bMap.find(in.args[0]), it2 = bMap.find(in.args[1]), it3 = bMap.find(in.args[2]);
             if (it1 == bMap.end() || it2 == bMap.end() || it3 == bMap.end()) { r.error = "lowering: powmod operands must be bigint"; return r; }
             int a = it1->second, e = it2->second, mm = it3->second;
@@ -1748,7 +2795,7 @@ inline LowerResult lowerModule(const Module &m, const std::string &entry = "main
             if (in.op == "bigint.mont_powmod") {
                 std::string why = hasAttr(in, "mont-combo") ? "mont-combo" : "mont-hw-marked";
                 r.notes.push_back(in.result + ": montgomery marked (" + why +
-                                  "); no dedicated OP_MONT in v0.3 L3; combo lowering=bpowmod");
+                                  "); no dedicated OP_MONT_POWMOD; combo lowering=bpowmod (standalone bigint.mont_mul uses OP_BMONT)");
             }
             bMap[in.result] = d;
             continue;

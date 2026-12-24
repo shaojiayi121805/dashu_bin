@@ -104,7 +104,7 @@ int main() {
         Module m2 = parseModule(p1);
         CHECK(printModule(m2) == p1);
     }
-    // loop with block params: parse + verify (not lowered by naive prototype)
+    // loop with block params: parse + verify + now lowered via general CFG lowering
     std::string loopSrc = R"IR(module @loop_demo {
   func @loop(%n: i64, %acc: bigint) -> bigint {
   ^entry:
@@ -128,9 +128,15 @@ int main() {
         CHECK(verifyModule(m).empty());
         std::string p1 = printModule(m), p2 = printModule(parseModule(p1));
         CHECK(p1 == p2);
-        LowerResult lr = lowerModule(m, "loop");
-        CHECK(!lr.ok);
-        CHECK(lr.error.find("multi-block") != std::string::npos || lr.error.find("parameters") != std::string::npos);
+        Value vn; vn.type = Type::I64; vn.i64 = 3;
+        Value va; va.type = Type::BigInt; va.bi = BigInt(1);
+        LowerResult lr = lowerModule(m, "loop", {vn, va});
+        CHECK(lr.ok);
+        if (lr.ok) {
+            std::string out, e;
+            CHECK(runVm(lr, out, e));
+            CHECK_MSG(out == "8", out);
+        }
     }
 
     // ---------------- IR-02 parser/printer roundtrip + location errors ----------------
@@ -632,7 +638,7 @@ int main() {
         }
         CHECK(bigParallel && !smallParallel);
         std::string txt = printModule(m);
-        CHECK(txt.find("%big: bigint = bigint.mul %a, %b [parallel]") != std::string::npos);
+        CHECK(txt.find("%big: bigint = bigint.mul %a, %b [ntt] [nttN64] [parallel]") != std::string::npos);
         // roundtrip attr
         Module m2 = parseModule(txt);
         CHECK(verifyModule(m2).empty());

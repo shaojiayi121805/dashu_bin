@@ -1,13 +1,17 @@
 // GJ-DSL P4 runtime + x86-64 JIT for straight-line bigint functions.
 // The runtime accepts runtime bigint arguments (including parameterized main),
-// executes any DSL function, and compiles a straight-line native thunk on
-// x86-64 that calls C++ bigint helpers. W^X is enforced via gjjit::ExecMem.
+// executes any DSL function, and compiles a straight-line native thunk on x86-64.
+// Simple small-integer programs get a whole-program native u64 fast path that
+// bypasses the C++ bigint helpers (including an inline modular-exponentiation
+// loop for powmod); overflow/negative/multi-limb cases fall back to the
+// helper-call loop. W^X is enforced via gjjit::ExecMem.
 #ifndef GJ_DSL_RUNTIME_H
 #define GJ_DSL_RUNTIME_H
 
 #include "../v10/gj_dsl.h"
 #include "../v10/gj_gjb.h"
 #include "../jit/gj_jit.h"
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +19,8 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace gjrt {
@@ -71,6 +77,9 @@ struct FlatProgram {
 struct JitCtx {
     std::vector<BigInt> *regs = nullptr;
     const std::vector<BigInt> *consts = nullptr;
+    // Reusable u64 slots for the whole-program scalar fast path; one slot per
+    // flat register. Only allocated when a compiled program enables that path.
+    uint64_t *scalars = nullptr;
     int failed = 0;
     char error[256] = {0};
 };
@@ -187,7 +196,23 @@ inline void rt_powmod(JitCtx *c, uint64_t p) noexcept {
         uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
         uint16_t b = (uint16_t)((p >> 32) & 0xffffu);
         uint16_t m = (uint16_t)((p >> 48) & 0xffffu);
-        r[dst] = gjbin::powMod(r[a], r[b], r[m]);
+        gjbin::powModTo(r[dst], r[a], r[b], r[m]);
+    } catch (const std::exception &e) { rt_fail(c, e.what()); }
+      catch (...) { rt_fail(c, "unknown exception"); }
+}
+// Fused big-constant powmod: operands come straight from the constant pool
+// (packed as dst, idxBase, idxExp, idxMod; each 16 bits), skipping the three
+// intermediate register copies for literal-only powmod such as rsa_like.
+inline void rt_powmodConst(JitCtx *c, uint64_t p) noexcept {
+    if (c->failed) return;
+    try {
+        std::vector<BigInt> &r = *c->regs;
+        const std::vector<BigInt> &cs = *c->consts;
+        uint16_t dst = (uint16_t)(p & 0xffffu);
+        uint16_t a = (uint16_t)((p >> 16) & 0xffffu);
+        uint16_t b = (uint16_t)((p >> 32) & 0xffffu);
+        uint16_t m = (uint16_t)((p >> 48) & 0xffffu);
+        gjbin::powModTo(r[dst], cs[a], cs[b], cs[m]);
     } catch (const std::exception &e) { rt_fail(c, e.what()); }
       catch (...) { rt_fail(c, "unknown exception"); }
 }
@@ -480,7 +505,8 @@ inline void optimizeFlat(FlatProgram &fp) {
     }
     fp.ops.swap(keep);
     // Fuse (tmp = a * imm) followed by (dst = tmp + imm2) when tmp is dead
-    // after that single use: one helper call instead of two.
+    // after that single use: one flattened op instead of two (native scalar
+    // path can inline it; helper path calls rt_muliadd once).
     std::vector<uint32_t> uses2(fp.nregs, 0);
     if (fp.retReg < uses2.size()) uses2[fp.retReg]++;
     for (const FlatOp &op : fp.ops) {
@@ -511,45 +537,488 @@ inline void optimizeFlat(FlatProgram &fp) {
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
+// Probe the concrete BigInt layout used by the emitted scalar path: 32-byte
+// BigInt with a 24-byte libstdc++ 3-pointer vector (GjVec; its GjAlloc is
+// stateless/empty) followed by neg at byte 24. This fast path is intentionally
+// enabled only for libstdc++ non-debug builds: _GLIBCXX_DEBUG / non-libstdc++
+// STL return false here. On any mismatch the JIT skips the scalar path and
+// uses the classic helper loop.
+inline bool nativeSmallLayoutOk() {
+    static const bool ok = []() -> bool {
+#if !defined(__GLIBCXX__) || defined(_GLIBCXX_DEBUG) || defined(_GLIBCXX_DEBUG_PEDANTIC)
+        return false;
+#else
+        // The native scalar path relies on libstdc++'s 3-pointer vector (24 B)
+        // followed by BigInt::neg at byte 24. Disable it if the ABI differs.
+        using Vec = decltype(BigInt::d);
+        if (!std::is_empty<Vec::allocator_type>::value) return false;
+        if (sizeof(Vec) != 24) return false;
+        if (sizeof(BigInt) != 32) return false;
+        BigInt one(0x1122334455667788ULL);
+        const uint64_t *w = reinterpret_cast<const uint64_t *>(&one);
+        uintptr_t start = (uintptr_t)w[0], finish = (uintptr_t)w[1];
+        if (!start || finish != start + sizeof(uint64_t)) return false;
+        if (*reinterpret_cast<const uint64_t *>(start) != 0x1122334455667788ULL) return false;
+        const unsigned char *raw = reinterpret_cast<const unsigned char *>(&one);
+        if (raw[24] != 0) return false;
+        BigInt neg(-5);
+        const unsigned char *nraw = reinterpret_cast<const unsigned char *>(&neg);
+        if (nraw[24] == 0) return false;
+        BigInt cap;
+        cap.d.reserve(4);
+        const uint64_t *cw = reinterpret_cast<const uint64_t *>(&cap);
+        if (!cw[0] || cw[1] != cw[0] || cw[2] != cw[0] + 4 * sizeof(uint64_t)) return false;
+        return true;
+#endif
+    }();
+    return ok;
+}
+
+// Copy a BigInt into an already-populated destination without going through
+// std::vector::operator= (which is branchy for the 1-2 limb hot case). Returns
+// false when the source does not fit the destination's current capacity or
+// the layout probe failed; callers then fall back to normal assignment.
+inline bool assignBigIntFast(BigInt &dst, const BigInt &src) {
+    if (&dst == &src) return true;
+    if (!nativeSmallLayoutOk()) return false;
+    const uint64_t *sw = reinterpret_cast<const uint64_t *>(&src);
+    const unsigned char *sraw = reinterpret_cast<const unsigned char *>(&src);
+    uintptr_t sstart = sw[0], sfinish = sw[1];
+    size_t n = (size_t)((sfinish - sstart) >> 3);
+    if (n > 2) return false;
+    uint64_t *dw = reinterpret_cast<uint64_t *>(&dst);
+    uintptr_t dstart = dw[0], dend = dw[2];
+    size_t dcap = dstart ? (size_t)((dend - dstart) >> 3) : 0;
+    if (n > dcap) return false;
+    if (n == 1) {
+        *reinterpret_cast<uint64_t *>(dstart) = *reinterpret_cast<const uint64_t *>(sstart);
+    } else if (n == 2) {
+        uint64_t *dp = reinterpret_cast<uint64_t *>(dstart);
+        const uint64_t *sp = reinterpret_cast<const uint64_t *>(sstart);
+        dp[0] = sp[0];
+        dp[1] = sp[1];
+    }
+    dw[1] = dstart + n * sizeof(uint64_t);
+    reinterpret_cast<unsigned char *>(&dst)[24] = sraw[24];
+    return true;
+}
+
+inline bool scalarFitsU64(const BigInt &v, uint64_t &out) {
+    if (v.neg || v.d.size() > 1) return false;
+    out = v.d.empty() ? 0ULL : v.d[0];
+    return true;
+}
+
+// Conservative eligibility check for the whole-program u64 scalar fast path.
+// Any unsupported op (only NEG is excluded), big literal, oversized frame or
+// non-small constant keeps the classic helper-call JIT; limits bound
+// code/slot size. F_POWMOD is allowed when base/exp/mod are proven u64 slots;
+// mod==0 falls back to the helper so its exact error text is preserved.
+inline bool scalarizableProgram(const FlatProgram &fp) {
+    if (fp.ops.empty() || fp.ops.size() > 8192 || fp.nargs > 16 || fp.nregs > 8192)
+        return false;
+    if (fp.retReg >= fp.nregs) return false;
+    std::vector<uint8_t> ok(fp.nregs, 0);
+    for (size_t i = 0; i < fp.nargs && i < ok.size(); i++) ok[i] = 1;
+    for (const FlatOp &op : fp.ops) {
+        if (op.dst >= fp.nregs) return false;
+        uint64_t dummy = 0;
+        switch (op.op) {
+            case F_CONST:
+                if (op.a >= fp.consts.size() || !scalarFitsU64(fp.consts[op.a], dummy))
+                    return false;
+                ok[op.dst] = 1;
+                break;
+            case F_MOV:
+                if (op.a >= fp.nregs || !ok[op.a]) return false;
+                ok[op.dst] = 1;
+                break;
+            case F_ADDI: case F_SUBI: case F_MULI: case F_MULADD:
+                if (op.a >= fp.nregs || !ok[op.a]) return false;
+                ok[op.dst] = 1;
+                break;
+            case F_ADD: case F_SUB: case F_MUL:
+                if (op.a >= fp.nregs || op.b >= fp.nregs || !ok[op.a] || !ok[op.b])
+                    return false;
+                ok[op.dst] = 1;
+                break;
+            case F_POWMOD:
+                if (op.a >= fp.nregs || op.b >= fp.nregs || op.c >= fp.nregs ||
+                    !ok[op.a] || !ok[op.b] || !ok[op.c])
+                    return false;
+                ok[op.dst] = 1;
+                break;
+            default:
+                return false;
+        }
+    }
+    return ok[fp.retReg] != 0;
+}
+
+using gjjit::x64::Code;
+
+inline void emitTest64(Code &c, int a, int b) {
+    c.rex(true, b, 0, a);
+    c.emit8(0x85);
+    c.modrm(3, b, a);
+}
+inline void emitCmpByteMemImm(Code &c, int base, int disp, uint8_t imm) {
+    c.rex(false, 0, 0, base);
+    c.emit8(0x80);
+    c.modrmMem(7, base, disp);
+    c.emit8(imm);
+}
+inline void emitMovByteMemImm(Code &c, int base, int disp, uint8_t imm) {
+    c.rex(false, 0, 0, base);
+    c.emit8(0xC6);
+    c.modrmMem(0, base, disp);
+    c.emit8(imm);
+}
+
+// Emit the straight-line x86-64 thunk. If the program is eligible, the first
+// block is a whole-program native u64 fast path (arguments checked small/
+// non-negative at entry, operations inlined with overflow/negative guards);
+// any guard failure jumps to the helper-call loop emitted after it, starting
+// from op 0. Ineligible programs emit only the helper-call loop, preserving
+// the original code shape.
 inline bool emitNative(const FlatProgram &fp, gjjit::ExecMem &mem, void *&fnOut,
-                       size_t &codeBytes, std::string &err) {
+                       size_t &codeBytes, std::string &err, bool *hasScalarOut = nullptr) {
     using namespace gjjit::x64;
     Code c;
+    const bool useScalar = nativeSmallLayoutOk() && scalarizableProgram(fp);
+    if (hasScalarOut) *hasScalarOut = useScalar;
     c.push64(R12);
+    if (useScalar) { c.push64(R13); c.push64(R14); }
 #ifdef _WIN32
     c.add_r_imm8(RSP, -32); // Win64 shadow space, keeps 16-byte alignment
 #endif
     c.mov_rr64(R12, argReg(0)); // R12 = ctx
-    for (size_t i = 0; i < fp.ops.size(); i++) {
-        const FlatOp &op = fp.ops[i];
-        void *helper = nullptr;
-        bool hasImm = false, hasImm2 = false;
-        switch (op.op) {
-            case F_CONST: helper = (void *)&rt_const; break;
-            case F_MOV: helper = (void *)&rt_mov; break;
-            case F_ADD: helper = (void *)&rt_add; break;
-            case F_SUB: helper = (void *)&rt_sub; break;
-            case F_MUL: helper = (void *)&rt_mul; break;
-            case F_NEG: helper = (void *)&rt_neg; break;
-            case F_POWMOD: helper = (void *)&rt_powmod; break;
-            case F_ADDI: helper = (void *)&rt_addi; hasImm = true; break;
-            case F_SUBI: helper = (void *)&rt_subi; hasImm = true; break;
-            case F_MULI: helper = (void *)&rt_muli; hasImm = true; break;
-            case F_MULADD: helper = (void *)&rt_muliadd; hasImm = true; hasImm2 = true; break;
-            default: err = "unknown flat op"; return false;
+    int slowLabel = c.newLabel();
+    if (useScalar) {
+        // R13 = &regs[0], R14 = scalar fast-path values (one u64 per register).
+        c.mov_rm64(R13, R12, (int)offsetof(JitCtx, regs));
+        c.mov_rm64(R13, R13, 0);
+        c.mov_rm64(R14, R12, (int)offsetof(JitCtx, scalars));
+        // Every argument must be a non-negative 0/1-limb BigInt at entry.
+        for (uint16_t i = 0; i < fp.nargs; i++) {
+            c.lea_rr64(RAX, R13, (int)i * (int)sizeof(BigInt));
+            emitCmpByteMemImm(c, RAX, 24, 0);
+            c.jcc(JNE, slowLabel);
+            c.mov_rm64(RCX, RAX, 0);
+            c.mov_rm64(RDX, RAX, 8);
+            c.sub_rr64(RDX, RCX);
+            c.mov_ri64(R10, 8);
+            c.cmp_rr64(RDX, R10);
+            c.jcc(JA, slowLabel);
+            c.xor_rr32(R9, R9);
+            c.cmp_rr64(RDX, R10);
+            int noLimb = c.newLabel();
+            c.jcc(JB, noLimb);
+            c.mov_rm64(R9, RCX, 0);
+            c.bind(noLimb);
+            c.mov_mr64(R14, (int)i * 8, R9);
         }
-        c.mov_rr64(argReg(0), R12);
-        c.mov_ri64(argReg(1), packOp(op.dst, op.a, op.b, op.c));
-        if (hasImm) c.mov_ri64(argReg(2), op.imm);
-        if (hasImm2) c.mov_ri64(argReg(3), op.imm2);
-        c.mov_ri64(RAX, (uint64_t)(uintptr_t)helper);
-        c.emit8(0xFF);
-        c.emit8(0xD0); // call rax
+        // Whole-program scalar block: no BigInt helper calls on the fast path.
+        // Any overflow / negative intermediate / non-small layout goes back to
+        // the full BigInt helper loop from op 0 (arguments are still untouched).
+        for (const FlatOp &op : fp.ops) {
+            const int doff = (int)op.dst * 8;
+            switch (op.op) {
+                case F_CONST: {
+                    uint64_t v = 0;
+                    scalarFitsU64(fp.consts[op.a], v);
+                    c.mov_ri64(R10, v);
+                    c.mov_mr64(R14, doff, R10);
+                    break;
+                }
+                case F_MOV:
+                    c.mov_rm64(RAX, R14, (int)op.a * 8);
+                    c.mov_mr64(R14, doff, RAX);
+                    break;
+                case F_ADDI:
+                    c.mov_rm64(RAX, R14, (int)op.a * 8);
+                    c.mov_ri64(RCX, op.imm);
+                    c.add_rr64(RAX, RCX);
+                    c.jcc(JB, slowLabel);
+                    c.mov_mr64(R14, doff, RAX);
+                    break;
+                case F_SUBI:
+                    c.mov_rm64(RAX, R14, (int)op.a * 8);
+                    c.mov_ri64(RCX, op.imm);
+                    c.cmp_rr64(RAX, RCX);
+                    c.jcc(JB, slowLabel);
+                    c.sub_rr64(RAX, RCX);
+                    c.mov_mr64(R14, doff, RAX);
+                    break;
+                case F_MULI:
+                    c.mov_rm64(RAX, R14, (int)op.a * 8);
+                    c.mov_ri64(RCX, op.imm);
+                    c.mul_rr64(RCX);
+                    emitTest64(c, RDX, RDX);
+                    c.jcc(JNE, slowLabel);
+                    c.mov_mr64(R14, doff, RAX);
+                    break;
+                case F_MULADD:
+                    c.mov_rm64(RAX, R14, (int)op.a * 8);
+                    c.mov_ri64(RCX, op.imm);
+                    c.mul_rr64(RCX);
+                    c.mov_ri64(RCX, op.imm2);
+                    c.add_rr64(RAX, RCX);
+                    c.adc_r_imm8(RDX, 0);
+                    c.jcc(JB, slowLabel);
+                    emitTest64(c, RDX, RDX);
+                    c.jcc(JNE, slowLabel);
+                    c.mov_mr64(R14, doff, RAX);
+                    break;
+                case F_ADD:
+                    c.mov_rm64(RAX, R14, (int)op.a * 8);
+                    c.mov_rm64(RCX, R14, (int)op.b * 8);
+                    c.add_rr64(RAX, RCX);
+                    c.jcc(JB, slowLabel);
+                    c.mov_mr64(R14, doff, RAX);
+                    break;
+                case F_SUB:
+                    c.mov_rm64(RAX, R14, (int)op.a * 8);
+                    c.mov_rm64(RCX, R14, (int)op.b * 8);
+                    c.cmp_rr64(RAX, RCX);
+                    c.jcc(JB, slowLabel);
+                    c.sub_rr64(RAX, RCX);
+                    c.mov_mr64(R14, doff, RAX);
+                    break;
+                case F_MUL:
+                    c.mov_rm64(RAX, R14, (int)op.a * 8);
+                    c.mov_rm64(RCX, R14, (int)op.b * 8);
+                    c.mul_rr64(RCX);
+                    emitTest64(c, RDX, RDX);
+                    c.jcc(JNE, slowLabel);
+                    c.mov_mr64(R14, doff, RAX);
+                    break;
+                case F_POWMOD: {
+                    // R8=base, R9=exp, R10=mod, R11=result. All are u64
+                    // scalars; mod==0 falls back so the helper reports the
+                    // exact modulus-is-zero error. mulmod is 128-bit
+                    // RDX:RAX / mod, valid because both factors are < mod.
+                    c.mov_rm64(R8, R14, (int)op.a * 8);
+                    c.mov_rm64(R9, R14, (int)op.b * 8);
+                    c.mov_rm64(R10, R14, (int)op.c * 8);
+                    emitTest64(c, R10, R10);
+                    c.jcc(JE, slowLabel);
+                    int modOk = c.newLabel();
+                    int powLoop = c.newLabel();
+                    int powEnd = c.newLabel();
+                    c.mov_ri64(RAX, 1);
+                    c.cmp_rr64(R10, RAX);
+                    c.jcc(JNE, modOk);
+                    c.xor_rr32(R11, R11); // mod == 1 => 0
+                    c.jmp(powEnd);
+                    c.bind(modOk);
+                    c.mov_rr64(RAX, R8);
+                    c.xor_rr32(RDX, RDX);
+                    c.div_rr64(R10);
+                    c.mov_rr64(R8, RDX);  // base %= mod
+                    c.mov_ri64(R11, 1);   // result = 1
+                    c.bind(powLoop);
+                    emitTest64(c, R9, R9);
+                    c.jcc(JE, powEnd);
+                    c.bt_ri64(R9, 0);
+                    int skipMul = c.newLabel();
+                    c.jcc(JAE, skipMul);
+                    c.mov_rr64(RAX, R11);
+                    c.mul_rr64(R8);
+                    c.div_rr64(R10);
+                    c.mov_rr64(R11, RDX);
+                    c.bind(skipMul);
+                    c.shr_ri8(R9, 1);
+                    emitTest64(c, R9, R9);
+                    c.jcc(JE, powEnd);
+                    c.mov_rr64(RAX, R8);
+                    c.mul_rr64(R8);
+                    c.div_rr64(R10);
+                    c.mov_rr64(R8, RDX);
+                    c.jmp(powLoop);
+                    c.bind(powEnd);
+                    c.mov_mr64(R14, doff, R11);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        // Store the returned scalar into retReg's BigInt and reuse common epilogue.
+        c.mov_rm64(RAX, R14, (int)fp.retReg * 8);
+        c.lea_rr64(RCX, R13, (int)fp.retReg * (int)sizeof(BigInt));
+        c.mov_rm64(R8, RCX, 0);   // d._M_start (non-null => capacity >= 1)
+        c.mov_rm64(R9, RCX, 8);   // d._M_finish
+        emitTest64(c, RAX, RAX);
+        int retZero = c.newLabel(), retNegSet = c.newLabel();
+        c.jcc(JE, retZero);
+        emitTest64(c, R8, R8);
+        c.jcc(JE, slowLabel);     // empty vector with no storage: fall back to alloc
+        c.lea_rr64(R10, R8, 8);
+        c.mov_mr64(RCX, 8, R10);  // finish = start + 1 limb (reuse capacity)
+        c.mov_mr64(R8, 0, RAX);
+        c.jmp(retNegSet);
+        c.bind(retZero);
+        c.cmp_rr64(R9, R8);
+        int retZeroDone = c.newLabel();
+        c.jcc(JE, retZeroDone);
+        c.mov_mr64(RCX, 8, R8);   // zero: clear to size 0
+        c.bind(retZeroDone);
+        c.bind(retNegSet);
+        emitMovByteMemImm(c, RCX, 24, 0);
+        int doneLabel = c.newLabel();
+        c.jmp(doneLabel);
+        c.bind(slowLabel);
+        // Slow path is emitted below; jump target for scalar success is after it.
+        // (doneLabel is bound after the helper loop below.)
+        // fall through to helper loop
+        // Literal-only powmod fusion: if base/exp/mod are F_CONST results used
+        // solely by this F_POWMOD, skip the three const copies and call the
+        // const-pool helper directly.
+        std::vector<int> constDef(fp.nregs, -1), useCnt(fp.nregs, 0);
+        for (size_t i = 0; i < fp.ops.size(); i++) {
+            const FlatOp &o = fp.ops[i];
+            if (o.op == F_CONST) { if (o.dst < fp.nregs) constDef[o.dst] = (int)i; continue; }
+            auto use = [&](uint16_t r) { if (r < fp.nregs) useCnt[r]++; };
+            switch (o.op) {
+                case F_MOV: case F_ADDI: case F_SUBI: case F_MULI: case F_MULADD: case F_NEG:
+                    use(o.a); break;
+                case F_ADD: case F_SUB: case F_MUL: use(o.a); use(o.b); break;
+                case F_POWMOD: use(o.a); use(o.b); use(o.c); break;
+                default: break;
+            }
+        }
+        std::vector<uint64_t> constPow(fp.ops.size(), ~0ULL);
+        std::vector<uint8_t> skipOp(fp.ops.size(), 0);
+        for (size_t i = 0; i < fp.ops.size(); i++) {
+            const FlatOp &o = fp.ops[i];
+            if (o.op != F_POWMOD) continue;
+            if (o.dst >= fp.nregs || o.a >= fp.nregs || o.b >= fp.nregs || o.c >= fp.nregs) continue;
+            int da = constDef[o.a], db = constDef[o.b], dc = constDef[o.c];
+            if (da < 0 || db < 0 || dc < 0) continue;
+            if (o.dst == o.a || o.dst == o.b || o.dst == o.c) continue;
+            int oa = 1 + (o.b == o.a ? 1 : 0) + (o.c == o.a ? 1 : 0);
+            int ob = (o.b == o.a ? 0 : 1) + (o.c == o.b ? 1 : 0);
+            int oc = (o.c == o.a || o.c == o.b) ? 0 : 1;
+            if (useCnt[o.a] != oa) continue;
+            if (o.b != o.a && useCnt[o.b] != ob) continue;
+            if (o.c != o.a && o.c != o.b && useCnt[o.c] != oc) continue;
+            if (skipOp[(size_t)da] || skipOp[(size_t)db] || skipOp[(size_t)dc]) continue;
+            skipOp[(size_t)da] = skipOp[(size_t)db] = skipOp[(size_t)dc] = 1;
+            uint64_t pk = (uint64_t)o.dst | ((uint64_t)fp.ops[(size_t)da].a << 16) |
+                          ((uint64_t)fp.ops[(size_t)db].a << 32) | ((uint64_t)fp.ops[(size_t)dc].a << 48);
+            constPow[i] = pk;
+        }
+        for (size_t i = 0; i < fp.ops.size(); i++) {
+            if (skipOp[i]) continue;
+            if (constPow[i] != ~0ULL) {
+                c.mov_rr64(argReg(0), R12);
+                c.mov_ri64(argReg(1), constPow[i]);
+                c.mov_ri64(RAX, (uint64_t)(uintptr_t)&rt_powmodConst);
+                c.emit8(0xFF); c.emit8(0xD0);
+                continue;
+            }
+            const FlatOp &op = fp.ops[i];
+            void *helper = nullptr;
+            bool hasImm = false, hasImm2 = false;
+            switch (op.op) {
+                case F_CONST: helper = (void *)&rt_const; break;
+                case F_MOV: helper = (void *)&rt_mov; break;
+                case F_ADD: helper = (void *)&rt_add; break;
+                case F_SUB: helper = (void *)&rt_sub; break;
+                case F_MUL: helper = (void *)&rt_mul; break;
+                case F_NEG: helper = (void *)&rt_neg; break;
+                case F_POWMOD: helper = (void *)&rt_powmod; break;
+                case F_ADDI: helper = (void *)&rt_addi; hasImm = true; break;
+                case F_SUBI: helper = (void *)&rt_subi; hasImm = true; break;
+                case F_MULI: helper = (void *)&rt_muli; hasImm = true; break;
+                case F_MULADD: helper = (void *)&rt_muliadd; hasImm = true; hasImm2 = true; break;
+                default: err = "unknown flat op"; return false;
+            }
+            c.mov_rr64(argReg(0), R12);
+            c.mov_ri64(argReg(1), packOp(op.dst, op.a, op.b, op.c));
+            if (hasImm) c.mov_ri64(argReg(2), op.imm);
+            if (hasImm2) c.mov_ri64(argReg(3), op.imm2);
+            c.mov_ri64(RAX, (uint64_t)(uintptr_t)helper);
+            c.emit8(0xFF);
+            c.emit8(0xD0); // call rax
+        }
+        c.bind(doneLabel);
+    } else {
+        std::vector<int> constDef(fp.nregs, -1), useCnt(fp.nregs, 0);
+        for (size_t i = 0; i < fp.ops.size(); i++) {
+            const FlatOp &o = fp.ops[i];
+            if (o.op == F_CONST) { if (o.dst < fp.nregs) constDef[o.dst] = (int)i; continue; }
+            auto use = [&](uint16_t r) { if (r < fp.nregs) useCnt[r]++; };
+            switch (o.op) {
+                case F_MOV: case F_ADDI: case F_SUBI: case F_MULI: case F_MULADD: case F_NEG:
+                    use(o.a); break;
+                case F_ADD: case F_SUB: case F_MUL: use(o.a); use(o.b); break;
+                case F_POWMOD: use(o.a); use(o.b); use(o.c); break;
+                default: break;
+            }
+        }
+        std::vector<uint64_t> constPow(fp.ops.size(), ~0ULL);
+        std::vector<uint8_t> skipOp(fp.ops.size(), 0);
+        for (size_t i = 0; i < fp.ops.size(); i++) {
+            const FlatOp &o = fp.ops[i];
+            if (o.op != F_POWMOD) continue;
+            if (o.dst >= fp.nregs || o.a >= fp.nregs || o.b >= fp.nregs || o.c >= fp.nregs) continue;
+            int da = constDef[o.a], db = constDef[o.b], dc = constDef[o.c];
+            if (da < 0 || db < 0 || dc < 0) continue;
+            if (o.dst == o.a || o.dst == o.b || o.dst == o.c) continue;
+            int oa = 1 + (o.b == o.a ? 1 : 0) + (o.c == o.a ? 1 : 0);
+            int ob = (o.b == o.a ? 0 : 1) + (o.c == o.b ? 1 : 0);
+            int oc = (o.c == o.a || o.c == o.b) ? 0 : 1;
+            if (useCnt[o.a] != oa) continue;
+            if (o.b != o.a && useCnt[o.b] != ob) continue;
+            if (o.c != o.a && o.c != o.b && useCnt[o.c] != oc) continue;
+            if (skipOp[(size_t)da] || skipOp[(size_t)db] || skipOp[(size_t)dc]) continue;
+            skipOp[(size_t)da] = skipOp[(size_t)db] = skipOp[(size_t)dc] = 1;
+            uint64_t pk = (uint64_t)o.dst | ((uint64_t)fp.ops[(size_t)da].a << 16) |
+                          ((uint64_t)fp.ops[(size_t)db].a << 32) | ((uint64_t)fp.ops[(size_t)dc].a << 48);
+            constPow[i] = pk;
+        }
+        for (size_t i = 0; i < fp.ops.size(); i++) {
+            if (skipOp[i]) continue;
+            if (constPow[i] != ~0ULL) {
+                c.mov_rr64(argReg(0), R12);
+                c.mov_ri64(argReg(1), constPow[i]);
+                c.mov_ri64(RAX, (uint64_t)(uintptr_t)&rt_powmodConst);
+                c.emit8(0xFF); c.emit8(0xD0);
+                continue;
+            }
+            const FlatOp &op = fp.ops[i];
+            void *helper = nullptr;
+            bool hasImm = false, hasImm2 = false;
+            switch (op.op) {
+                case F_CONST: helper = (void *)&rt_const; break;
+                case F_MOV: helper = (void *)&rt_mov; break;
+                case F_ADD: helper = (void *)&rt_add; break;
+                case F_SUB: helper = (void *)&rt_sub; break;
+                case F_MUL: helper = (void *)&rt_mul; break;
+                case F_NEG: helper = (void *)&rt_neg; break;
+                case F_POWMOD: helper = (void *)&rt_powmod; break;
+                case F_ADDI: helper = (void *)&rt_addi; hasImm = true; break;
+                case F_SUBI: helper = (void *)&rt_subi; hasImm = true; break;
+                case F_MULI: helper = (void *)&rt_muli; hasImm = true; break;
+                case F_MULADD: helper = (void *)&rt_muliadd; hasImm = true; hasImm2 = true; break;
+                default: err = "unknown flat op"; return false;
+            }
+            c.mov_rr64(argReg(0), R12);
+            c.mov_ri64(argReg(1), packOp(op.dst, op.a, op.b, op.c));
+            if (hasImm) c.mov_ri64(argReg(2), op.imm);
+            if (hasImm2) c.mov_ri64(argReg(3), op.imm2);
+            c.mov_ri64(RAX, (uint64_t)(uintptr_t)helper);
+            c.emit8(0xFF);
+            c.emit8(0xD0); // call rax
+        }
     }
     c.mov_ri64(RAX, (uint64_t)fp.retReg);
 #ifdef _WIN32
     c.add_r_imm8(RSP, 32);
 #endif
+    if (useScalar) { c.pop64(R14); c.pop64(R13); }
     c.pop64(R12);
     c.ret();
     if (!c.resolve()) { err = "unresolved JIT label"; return false; }
@@ -560,6 +1029,8 @@ inline bool emitNative(const FlatProgram &fp, gjjit::ExecMem &mem, void *&fnOut,
     codeBytes = c.b.size();
     return true;
 }
+#else
+inline bool assignBigIntFast(BigInt &, const BigInt &) { return false; }
 #endif
 
 } // namespace detail
@@ -599,6 +1070,10 @@ public:
         lastFuncName_.clear();
         lastFunc_ = nullptr;
         lastCompiled_ = nullptr;
+        fastConst_ = nullptr;
+        fastArgs_ = 0;
+        fastOps_ = 0;
+        fastCodeBytes_ = 0;
         src_ = src;
         try {
             prog_ = gjdsl::parseProgram(src);
@@ -639,111 +1114,43 @@ public:
         return ensureJit(*c, false, err);
     }
 
-    RunResult call(const std::string &funcName, const std::vector<BigInt> &args,
+    // Hot steady-state wrapper: tiny enough to inline. The single-constant
+    // case returns a cached BigInt copy and skips all of callGeneral's checks.
+    RunResult call(std::string_view funcName, const std::vector<BigInt> &args,
                    const RunOptions &opt = RunOptions()) {
         RunResult rr;
-        const gjdsl::Func *fp = nullptr;
-        if (lastFunc_ && funcName == lastFuncName_) {
-            fp = lastFunc_;
-        } else {
-            auto fit = funcs_.find(funcName);
-            if (fit == funcs_.end()) {
-                rr.error = "unknown function '" + funcName + "'";
-                return rr;
-            }
-            fp = fit->second;
-            lastFuncName_ = funcName;
-            lastFunc_ = fp;
-            lastCompiled_ = nullptr;
-        }
-        const gjdsl::Func &f = *fp;
-        if (args.size() != f.params.size()) {
-            std::ostringstream o;
-            o << "function '" << funcName << "' expects " << f.params.size()
-              << " arguments, got " << args.size();
-            rr.error = o.str();
-            return rr;
-        }
-        if (args.size() > kMaxParams) {
-            rr.error = "too many arguments (max " + std::to_string(kMaxParams) + ")";
-            return rr;
-        }
-        Compiled *c = lastCompiled_;
-        if (!c) {
-            std::string perr;
-            if (!getCompiled(f, c, perr)) { rr.error = perr; return rr; }
-            lastCompiled_ = c;
-        }
-        if (args.size() > (size_t)c->flat.nregs) {
-            rr.error = "argument register overflow (max " + std::to_string(c->flat.nregs) + ")";
-            return rr;
-        }
-        if (opt.maxOps != 0 && c->flat.ops.size() > opt.maxOps) {
-            rr.error = "runtime op limit exceeded";
-            return rr;
-        }
-        rr.ops = c->flat.ops.size();
-
-        bool wantJit = opt.mode != ExecMode::Interp;
-        if (wantJit) {
-            std::string jerr;
-            if (ensureJit(*c, opt.forceCompileFail, jerr)) {
-#if defined(__x86_64__) || defined(_M_X64)
-                try {
-                    if (c->flat.ops.size() == 1 && c->flat.ops[0].op == detail::F_CONST &&
-                        c->flat.ops[0].dst == c->flat.retReg && c->flat.ops[0].a < c->flat.consts.size()) {
-                        rr.ok = true;
-                        rr.usedJit = true;
-                        rr.value = c->flat.consts[c->flat.ops[0].a];
-                        rr.codeBytes = c->codeBytes;
-                        return rr;
-                    }
-                    if (scratch_.size() < c->flat.nregs) scratch_.resize(c->flat.nregs);
-                    std::vector<BigInt> &regs = scratch_;
-                    for (size_t i = 0; i < args.size(); i++) regs[i] = args[i];
-                    detail::JitCtx ctx;
-                    ctx.regs = &regs;
-                    ctx.consts = &c->flat.consts;
-                    ctx.failed = 0;
-                    ctx.error[0] = 0;
-                    typedef uint64_t (*JitFn)(detail::JitCtx *);
-                    JitFn fn = (JitFn)c->fn;
-                    uint64_t ret = fn(&ctx);
-                    if (ctx.failed) {
-                        std::string detail = ctx.error[0] ? std::string(ctx.error)
-                                                          : std::string("runtime bigint operation failed");
-                        rr.error = std::string("runtime exception: ") + detail;
-                        return rr;
-                    }
-                    if (ret >= regs.size()) { rr.error = "JIT returned invalid register"; return rr; }
-                    rr.ok = true;
-                    rr.usedJit = true;
-                    rr.value = std::move(regs[(size_t)ret]);
-                    rr.codeBytes = c->codeBytes;
-                    return rr;
-                } catch (const std::exception &e) {
-                    rr.error = std::string("JIT execution exception: ") + e.what();
-                    return rr;
-                }
-#endif
-            } else if (opt.mode == ExecMode::Jit) {
-                rr.error = jerr.empty() ? "JIT unavailable" : jerr;
-                return rr;
-            }
-        }
-        // Interpreter fallback / Interp mode.
-        try {
-            BigInt value;
-            std::string ierr;
-            if (!evalFunc(f, args, value, 0, ierr)) { rr.error = ierr; return rr; }
+        const BigInt *fc = fastConst(funcName, args.size(), opt);
+        if (fc) {
             rr.ok = true;
-            rr.usedJit = false;
-            rr.value = value;
-            return rr;
-        } catch (const std::exception &e) {
-            rr.error = std::string("runtime exception: ") + e.what();
+            rr.usedJit = true;
+            rr.ops = fastOps_;
+            rr.codeBytes = fastCodeBytes_;
+            rr.value = *fc;
             return rr;
         }
+        callGeneral(funcName, args, opt, rr, nullptr);
+        return rr;
+    }
+
+    // Out-parameter form: on success copies the result into caller-owned
+    // `out` (reusing its existing buffer/capacity), avoiding a fresh RunResult
+    // BigInt allocation on every call. `out` is untouched on failure.
+    bool callInto(std::string_view funcName, const std::vector<BigInt> &args,
+                  BigInt &out, const RunOptions &opt = RunOptions(),
+                  std::string *error = nullptr) {
+        const BigInt *fc = fastConst(funcName, args.size(), opt);
+        if (fc) {
+            if (!detail::assignBigIntFast(out, *fc)) out = *fc;
+            if (error) error->clear();
+            return true;
+        }
+        RunResult rr;
+        bool ok = callGeneral(funcName, args, opt, rr, &out);
+        if (error) {
+            if (ok) error->clear();
+            else *error = rr.error;
+        }
+        return ok;
     }
 
     RunResult runMain(const std::vector<BigInt> &args, const RunOptions &opt = RunOptions()) {
@@ -755,11 +1162,157 @@ private:
         detail::FlatProgram flat;
         bool jitTried = false;
         bool jitReady = false;
+        bool hasScalar = false;
         std::string jitError;
         gjjit::ExecMem mem;
         void *fn = nullptr;
         size_t codeBytes = 0;
     };
+
+    const BigInt *fastConst(std::string_view funcName, size_t nargs,
+                            const RunOptions &opt) const {
+        if (!fastConst_) return nullptr;
+        if (opt.mode == ExecMode::Interp || opt.forceCompileFail) return nullptr;
+        if (nargs != fastArgs_) return nullptr;
+        if (opt.maxOps != 0 && fastOps_ > opt.maxOps) return nullptr;
+        if (funcName != std::string_view(lastFuncName_)) return nullptr;
+        return fastConst_;
+    }
+
+    void cacheFast(const Compiled &c, size_t nargs) {
+        fastConst_ = nullptr;
+        fastArgs_ = nargs;
+        fastOps_ = c.flat.ops.size();
+        fastCodeBytes_ = c.codeBytes;
+        if (c.jitReady && c.flat.ops.size() == 1 &&
+            c.flat.ops[0].op == detail::F_CONST &&
+            c.flat.ops[0].dst == c.flat.retReg &&
+            c.flat.ops[0].a < c.flat.consts.size()) {
+            fastConst_ = &c.flat.consts[c.flat.ops[0].a];
+        }
+    }
+
+    bool callGeneral(std::string_view funcName, const std::vector<BigInt> &args,
+                     const RunOptions &opt, RunResult &rr, BigInt *out) {
+        const gjdsl::Func *fp = nullptr;
+        if (lastFunc_ && funcName == std::string_view(lastFuncName_)) {
+            fp = lastFunc_;
+        } else {
+            auto fit = funcs_.find(std::string(funcName));
+            if (fit == funcs_.end()) {
+                rr.error = "unknown function '" + std::string(funcName) + "'";
+                return false;
+            }
+            fp = fit->second;
+            lastFuncName_.assign(funcName.data(), funcName.size());
+            lastFunc_ = fp;
+            lastCompiled_ = nullptr;
+            fastConst_ = nullptr;
+        }
+        const gjdsl::Func &f = *fp;
+        if (args.size() != f.params.size()) {
+            std::ostringstream o;
+            o << "function '" << funcName << "' expects " << f.params.size()
+              << " arguments, got " << args.size();
+            rr.error = o.str();
+            return false;
+        }
+        if (args.size() > kMaxParams) {
+            rr.error = "too many arguments (max " + std::to_string(kMaxParams) + ")";
+            return false;
+        }
+        Compiled *c = lastCompiled_;
+        if (!c) {
+            std::string perr;
+            if (!getCompiled(f, c, perr)) { rr.error = perr; return false; }
+            lastCompiled_ = c;
+        }
+        if (args.size() > (size_t)c->flat.nregs) {
+            rr.error = "argument register overflow (max " + std::to_string(c->flat.nregs) + ")";
+            return false;
+        }
+        if (opt.maxOps != 0 && c->flat.ops.size() > opt.maxOps) {
+            rr.error = "runtime op limit exceeded";
+            return false;
+        }
+        rr.ops = c->flat.ops.size();
+
+        bool wantJit = opt.mode != ExecMode::Interp;
+        if (wantJit) {
+            std::string jerr;
+            if (ensureJit(*c, opt.forceCompileFail, jerr)) {
+                cacheFast(*c, f.params.size());
+#if defined(__x86_64__) || defined(_M_X64)
+                try {
+                    if (c->flat.ops.size() == 1 && c->flat.ops[0].op == detail::F_CONST &&
+                        c->flat.ops[0].dst == c->flat.retReg && c->flat.ops[0].a < c->flat.consts.size()) {
+                        rr.ok = true;
+                        rr.usedJit = true;
+                        rr.codeBytes = c->codeBytes;
+                        const BigInt &cv = c->flat.consts[c->flat.ops[0].a];
+                        if (out) {
+                            if (!detail::assignBigIntFast(*out, cv)) *out = cv;
+                        } else rr.value = cv;
+                        return true;
+                    }
+                    if (scratch_.size() < c->flat.nregs) scratch_.resize(c->flat.nregs);
+                    std::vector<BigInt> &regs = scratch_;
+                    for (size_t i = 0; i < args.size(); i++) regs[i] = args[i];
+                    if (c->hasScalar && scalar_.size() < c->flat.nregs)
+                        scalar_.resize(c->flat.nregs);
+                    detail::JitCtx ctx;
+                    ctx.regs = &regs;
+                    ctx.consts = &c->flat.consts;
+                    ctx.scalars = scalar_.empty() ? nullptr : scalar_.data();
+                    ctx.failed = 0;
+                    ctx.error[0] = 0;
+                    typedef uint64_t (*JitFn)(detail::JitCtx *);
+                    JitFn fn = (JitFn)c->fn;
+                    uint64_t ret = fn(&ctx);
+                    if (ctx.failed) {
+                        std::string detail = ctx.error[0] ? std::string(ctx.error)
+                                                          : std::string("runtime bigint operation failed");
+                        rr.error = std::string("runtime exception: ") + detail;
+                        return false;
+                    }
+                    if (ret >= regs.size()) { rr.error = "JIT returned invalid register"; return false; }
+                    rr.ok = true;
+                    rr.usedJit = true;
+                    // Keep a small scalar-path return register populated: the next call
+                    // reuses its 1-limb storage without falling back to the helpers.
+                    BigInt &rv = regs[(size_t)ret];
+                    if (out) {
+                        if (!detail::assignBigIntFast(*out, rv)) *out = rv;
+                    } else if (c->hasScalar && !rv.neg && rv.d.size() <= 1) rr.value = rv;
+                    else rr.value = std::move(rv);
+                    rr.codeBytes = c->codeBytes;
+                    return true;
+                } catch (const std::exception &e) {
+                    rr.error = std::string("JIT execution exception: ") + e.what();
+                    return false;
+                }
+#endif
+            } else if (opt.mode == ExecMode::Jit) {
+                rr.error = jerr.empty() ? "JIT unavailable" : jerr;
+                return false;
+            }
+        }
+        // Interpreter fallback / Interp mode.
+        try {
+            BigInt value;
+            std::string ierr;
+            if (!evalFunc(f, args, value, 0, ierr)) { rr.error = ierr; return false; }
+            rr.ok = true;
+            rr.usedJit = false;
+            if (out) {
+                if (!detail::assignBigIntFast(*out, value)) *out = std::move(value);
+            } else rr.value = std::move(value);
+            return true;
+        } catch (const std::exception &e) {
+            rr.error = std::string("runtime exception: ") + e.what();
+            return false;
+        }
+    }
 
     bool getCompiled(const gjdsl::Func &f, Compiled *&out, std::string &err) {
         auto it = compiled_.find(f.name);
@@ -787,7 +1340,7 @@ private:
         void *fn = nullptr;
         size_t bytes = 0;
         std::string e;
-        if (!detail::emitNative(c.flat, c.mem, fn, bytes, e)) {
+        if (!detail::emitNative(c.flat, c.mem, fn, bytes, e, &c.hasScalar)) {
             c.jitError = e.empty() ? "JIT compile failed" : e;
             err = c.jitError;
             return false;
@@ -877,9 +1430,14 @@ private:
     std::map<std::string, const gjdsl::Func *> funcs_;
     std::map<std::string, std::unique_ptr<Compiled> > compiled_;
     std::vector<BigInt> scratch_;
+    std::vector<uint64_t> scalar_;
     std::string lastFuncName_;
     const gjdsl::Func *lastFunc_ = nullptr;
     Compiled *lastCompiled_ = nullptr;
+    const BigInt *fastConst_ = nullptr;
+    size_t fastArgs_ = 0;
+    size_t fastOps_ = 0;
+    size_t fastCodeBytes_ = 0;
 };
 
 } // namespace gjrt

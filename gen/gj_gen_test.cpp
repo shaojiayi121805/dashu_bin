@@ -43,7 +43,7 @@ static void runCase(const Case &c) {
         if (!err.ok()) return;
         std::string want = std::to_string(gen.selected);
         check(gen.expected.size() == (size_t)c.n, tag + " expected vector size");
-        check(gen.butterflies == (c.n / 2) * (c.n == 2 ? 1 : (c.n == 4 ? 2 : 3)),
+        check(gen.butterflies == (c.n / 2) * (c.n == 2 ? 1 : (c.n == 4 ? 2 : (c.n == 8 ? 3 : 4))),
               tag + " butterfly count");
         check(gen.irInstrCount > 0, tag + " ir instruction count");
         auto verrs = gjir::verifyModuleDetailed(gen.module);
@@ -125,9 +125,9 @@ int main() {
         p.n = 3; p.mod = 17; p.omega = 16;
         (void)gjgen::generateNtt(p, {1, 2, 3}, 0, err);
         check(err.code == gjgen::ErrorCode::BadN, "negative n=3 code");
-        p.n = 16; p.mod = 17; p.omega = 2;
-        (void)gjgen::generateNtt(p, std::vector<uint64_t>(16, 1), 0, err);
-        check(err.code == gjgen::ErrorCode::BadN, "negative n=16 code");
+        p.n = 128; p.mod = 17; p.omega = 2;
+        (void)gjgen::generateNtt(p, std::vector<uint64_t>(128, 1), 0, err);
+        check(err.code == gjgen::ErrorCode::BadN, "negative n=128 code");
 
         p.n = 2; p.mod = 2; p.omega = 1;
         (void)gjgen::generateNtt(p, {1, 0}, 0, err);
@@ -190,6 +190,10 @@ int main() {
     runCase({8, 257, 4, {1, 2, 3, 4, 5, 6, 7, 8}});
     runCase({8, 998244353ULL, 372528824ULL, {1, 2, 3, 4, 5, 6, 7, 8}});
     runCase({8, 998244353ULL, 372528824ULL, {123456, 0, 998244352ULL, 1, 42, 999, 5, 7}});
+    runCase({16, 17, 3, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}});
+    runCase({16, 257, 249, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}});
+    runCase({16, 998244353ULL, 929031873ULL,
+             {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}});
 
     std::cout << "GJ_GEN_TEST " << (gFails == 0 ? "OK" : "FAIL")
               << " checks=" << gChecks << " fails=" << gFails << "\n";

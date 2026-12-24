@@ -1,7 +1,8 @@
 // GJ-HAL v0.4: unified limb-primitive hardware abstraction layer (L1).
 // - Pure functional limb API: r/a/b/n + carry/borrow return, no VM state.
 // - Backends: scalar reference, x86-64 base asm, BMI2+ADX (GJ-ASM), AVX2
-//   (gjbin adapter), AVX-512 IFMA (52-bit digit kernels), ARM64 NEON.
+//   (gjbin adapter), AVX-512 (independent 64-bit limb kernels + 52-bit IFMA
+//   digit kernels), ARM64 NEON (independent 64-bit limb kernels).
 // - Runtime detection + forced switch: auto|scalar|avx2|avx512|bmi2adx|base|neon.
 //   Unknown values and unavailable backends fall back to auto; never crash.
 // - IFMA 52-bit kernels are only callable when CPUID + OS XCR0 confirm AVX512IFMA.
@@ -445,6 +446,192 @@ inline u64 ifma52_addmul_1(u64 *r, const u64 *a, std::size_t n, u64 c) {
 }
 #endif
 
+// ---------------- AVX-512 64-bit limb kernels ----------------
+// Independent 64-bit limb path (does not reuse the AVX2/gjbin provider).
+// AVX-512 has no 64x64->128 vector multiply, so 64x64->128 products are
+// built from four 32x32->64 vpmuludq products per qword lane (8 lanes at a
+// time), then the dependent carry/borrow chain is propagated in order.
+// All instructions used here belong to AVX-512F (no AVX-512DQ/IFMA needed).
+#if GJ_HAL_X86
+__attribute__((target("avx512f")))
+inline void avx512_mul64x8_vec(__m512i va, __m512i vb, __m512i &lo, __m512i &hi) {
+    const __m512i m32 = _mm512_set1_epi64((long long)0xffffffffULL);
+    __m512i alo = _mm512_and_si512(va, m32);
+    __m512i ahi = _mm512_srli_epi64(va, 32);
+    __m512i blo = _mm512_and_si512(vb, m32);
+    __m512i bhi = _mm512_srli_epi64(vb, 32);
+    __m512i p0 = _mm512_mul_epu32(alo, blo);
+    __m512i p1 = _mm512_mul_epu32(alo, bhi);
+    __m512i p2 = _mm512_mul_epu32(ahi, blo);
+    __m512i p3 = _mm512_mul_epu32(ahi, bhi);
+    __m512i s = _mm512_add_epi64(p1, p2);
+    __mmask8 sc = _mm512_cmplt_epu64_mask(s, p1); // p1+p2 carried past bit 64
+    lo = _mm512_add_epi64(p0, _mm512_slli_epi64(s, 32));
+    __mmask8 lc = _mm512_cmplt_epu64_mask(lo, p0); // p0 + (s<<32) carried
+    hi = _mm512_add_epi64(p3, _mm512_srli_epi64(s, 32));
+    hi = _mm512_mask_add_epi64(hi, sc, hi, _mm512_set1_epi64((long long)1 << 32));
+    hi = _mm512_mask_add_epi64(hi, lc, hi, _mm512_set1_epi64(1));
+}
+
+__attribute__((target("avx512f")))
+inline void avx512_mul64x8(const u64 *a, u64 c, u64 lo[8], u64 hi[8]) {
+    __m512i va = _mm512_loadu_si512((const void *)a);
+    __m512i vb = _mm512_set1_epi64((long long)c);
+    __m512i vl, vh;
+    avx512_mul64x8_vec(va, vb, vl, vh);
+    _mm512_storeu_si512((void *)lo, vl);
+    _mm512_storeu_si512((void *)hi, vh);
+}
+
+__attribute__((target("avx512f")))
+inline u64 avx512_add_n(u64 *r, const u64 *a, const u64 *b, std::size_t n) {
+    u64 carry = 0;
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512i va = _mm512_loadu_si512((const void *)(a + i));
+        __m512i vb = _mm512_loadu_si512((const void *)(b + i));
+        __m512i vs = _mm512_add_epi64(va, vb);
+        __mmask8 cm = _mm512_cmplt_epu64_mask(vs, va);
+        alignas(64) u64 s[8];
+        _mm512_store_si512((void *)s, vs);
+        for (int j = 0; j < 8; ++j) {
+            u64 x = s[j] + carry;
+            u64 e = (x < s[j]) ? 1u : 0u;
+            r[i + (std::size_t)j] = x;
+            carry = (u64)((cm >> j) & 1u) + e;
+        }
+    }
+    for (; i < n; ++i) {
+        u64 s1 = a[i] + b[i];
+        u64 c1 = (s1 < a[i]) ? 1u : 0u;
+        u64 s2 = s1 + carry;
+        u64 c2 = (s2 < s1) ? 1u : 0u;
+        r[i] = s2;
+        carry = c1 + c2;
+    }
+    return carry;
+}
+
+__attribute__((target("avx512f")))
+inline u64 avx512_sub_n(u64 *r, const u64 *a, const u64 *b, std::size_t n) {
+    u64 borrow = 0;
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512i va = _mm512_loadu_si512((const void *)(a + i));
+        __m512i vb = _mm512_loadu_si512((const void *)(b + i));
+        __m512i vd = _mm512_sub_epi64(va, vb);
+        __mmask8 bm = _mm512_cmplt_epu64_mask(va, vb);
+        alignas(64) u64 d[8];
+        _mm512_store_si512((void *)d, vd);
+        for (int j = 0; j < 8; ++j) {
+            u64 x = d[j] - borrow;
+            u64 e = (d[j] < borrow) ? 1u : 0u;
+            r[i + (std::size_t)j] = x;
+            borrow = (u64)((bm >> j) & 1u) + e;
+        }
+    }
+    for (; i < n; ++i) {
+        u64 d1 = a[i] - b[i];
+        u64 b1 = (a[i] < b[i]) ? 1u : 0u;
+        u64 d2 = d1 - borrow;
+        u64 b2 = (d1 < borrow) ? 1u : 0u;
+        r[i] = d2;
+        borrow = b1 + b2;
+    }
+    return borrow;
+}
+
+__attribute__((target("avx512f")))
+inline int avx512_cmp(const u64 *a, const u64 *b, std::size_t n) {
+    std::size_t i = n;
+    while (i >= 8) {
+        i -= 8;
+        __m512i va = _mm512_loadu_si512((const void *)(a + i));
+        __m512i vb = _mm512_loadu_si512((const void *)(b + i));
+        __mmask8 ne = _mm512_cmpneq_epi64_mask(va, vb);
+        if (ne) {
+            int j = 31 - __builtin_clz((unsigned)ne);
+            return (a[i + (std::size_t)j] > b[i + (std::size_t)j]) ? 1 : -1;
+        }
+    }
+    for (; i > 0; --i) {
+        if (a[i - 1] > b[i - 1]) return 1;
+        if (a[i - 1] < b[i - 1]) return -1;
+    }
+    return 0;
+}
+
+__attribute__((target("avx512f")))
+inline u64 avx512_mul_1(u64 *r, const u64 *a, std::size_t n, u64 c) {
+    u64 carry = 0;
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        alignas(64) u64 lo[8], hi[8];
+        avx512_mul64x8(a + i, c, lo, hi);
+        for (int j = 0; j < 8; ++j) {
+            u64 s = lo[j] + carry;
+            r[i + (std::size_t)j] = s;
+            carry = hi[j] + (s < lo[j] ? 1u : 0u);
+        }
+    }
+    for (; i < n; ++i) {
+        u128 p = (u128)a[i] * c + carry;
+        r[i] = (u64)p;
+        carry = (u64)(p >> 64);
+    }
+    return carry;
+}
+
+__attribute__((target("avx512f")))
+inline u64 avx512_addmul_1(u64 *r, const u64 *a, std::size_t n, u64 c) {
+    u64 carry = 0;
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        alignas(64) u64 lo[8], hi[8];
+        avx512_mul64x8(a + i, c, lo, hi);
+        for (int j = 0; j < 8; ++j) {
+            const std::size_t idx = i + (std::size_t)j;
+            u128 t = (u128)lo[j] + r[idx] + carry;
+            r[idx] = (u64)t;
+            carry = hi[j] + (u64)(t >> 64);
+        }
+    }
+    for (; i < n; ++i) {
+        u128 p = (u128)a[i] * c + r[i] + carry;
+        r[i] = (u64)p;
+        carry = (u64)(p >> 64);
+    }
+    return carry;
+}
+
+__attribute__((target("avx512f")))
+inline u64 avx512_submul_1(u64 *r, const u64 *a, std::size_t n, u64 c) {
+    u64 carry = 0;
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        alignas(64) u64 lo[8], hi[8];
+        avx512_mul64x8(a + i, c, lo, hi);
+        for (int j = 0; j < 8; ++j) {
+            const std::size_t idx = i + (std::size_t)j;
+            u64 plo = lo[j] + carry;
+            u64 phi = hi[j] + (plo < lo[j] ? 1u : 0u);
+            u64 old = r[idx];
+            r[idx] = old - plo;
+            carry = phi + (old < plo ? 1u : 0u);
+        }
+    }
+    for (; i < n; ++i) {
+        u128 p = (u128)a[i] * c + carry;
+        u64 plo = (u64)p;
+        u64 phi = (u64)(p >> 64);
+        u64 old = r[i];
+        r[i] = old - plo;
+        carry = phi + (old < plo ? 1u : 0u);
+    }
+    return carry;
+}
+#endif
+
 // ---------------- ARM64 NEON kernels ----------------
 #if GJ_HAL_ARM64
 inline u64 neon_add_n(u64 *r, const u64 *a, const u64 *b, std::size_t n) {
@@ -511,6 +698,134 @@ inline u64 neon_sub_n(u64 *r, const u64 *a, const u64 *b, std::size_t n) {
         borrow = b1 + b2;
     }
     return borrow;
+}
+
+inline int neon_cmp(const u64 *a, const u64 *b, std::size_t n) {
+    std::size_t i = n;
+    while (i >= 2) {
+        i -= 2;
+        uint64x2_t va = vld1q_u64(a + i);
+        uint64x2_t vb = vld1q_u64(b + i);
+        uint64x2_t vgt = vcgtq_u64(va, vb);
+        uint64x2_t vlt = vcgtq_u64(vb, va);
+        u64 g1 = vgetq_lane_u64(vgt, 1), g0 = vgetq_lane_u64(vgt, 0);
+        u64 l1 = vgetq_lane_u64(vlt, 1), l0 = vgetq_lane_u64(vlt, 0);
+        if (g1) return 1;
+        if (l1) return -1;
+        if (g0) return 1;
+        if (l0) return -1;
+    }
+    if (i == 1 && a[0] != b[0]) return a[0] > b[0] ? 1 : -1;
+    return 0;
+}
+
+// NEON has no 64x64->128 vector multiply either; split each qword into two
+// 32-bit halves and combine four vmull_u32 (2x32->64) products per lane.
+inline void neon_mul64x2(const uint64x2_t va, const uint64x2_t vb, uint64x2_t &lo, uint64x2_t &hi) {
+    uint32x4_t au = vreinterpretq_u32_u64(va);
+    uint32x4_t bu = vreinterpretq_u32_u64(vb);
+    uint32x4x2_t az = vuzpq_u32(au, bu); // val0=[a0l,a1l,b0l,b1l], val1=[a0h,a1h,b0h,b1h]
+    uint32x2_t alo = vget_low_u32(az.val[0]);
+    uint32x2_t blo = vget_high_u32(az.val[0]);
+    uint32x2_t ahi = vget_low_u32(az.val[1]);
+    uint32x2_t bhi = vget_high_u32(az.val[1]);
+    uint64x2_t p0 = vmull_u32(alo, blo);
+    uint64x2_t p1 = vmull_u32(alo, bhi);
+    uint64x2_t p2 = vmull_u32(ahi, blo);
+    uint64x2_t p3 = vmull_u32(ahi, bhi);
+    uint64x2_t s = vaddq_u64(p1, p2);
+    uint64x2_t sc = vshrq_n_u64(vcgtq_u64(p1, s), 63); // 1 if p1+p2 overflowed
+    uint64x2_t tlo = vaddq_u64(p0, vshlq_n_u64(s, 32));
+    uint64x2_t lc = vshrq_n_u64(vcgtq_u64(p0, tlo), 63);
+    uint64x2_t thi = vaddq_u64(p3, vshrq_n_u64(s, 32));
+    thi = vaddq_u64(thi, vshlq_n_u64(sc, 32));
+    thi = vaddq_u64(thi, lc);
+    lo = tlo;
+    hi = thi;
+}
+
+inline u64 neon_mul_1(u64 *r, const u64 *a, std::size_t n, u64 c) {
+    const uint64x2_t vc = vdupq_n_u64(c);
+    u64 carry = 0;
+    std::size_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        uint64x2_t va = vld1q_u64(a + i);
+        uint64x2_t lo, hi;
+        neon_mul64x2(va, vc, lo, hi);
+        u64 lo0 = vgetq_lane_u64(lo, 0), lo1 = vgetq_lane_u64(lo, 1);
+        u64 hi0 = vgetq_lane_u64(hi, 0), hi1 = vgetq_lane_u64(hi, 1);
+        u64 s0 = lo0 + carry;
+        r[i] = s0;
+        carry = hi0 + (s0 < lo0 ? 1u : 0u);
+        u64 s1 = lo1 + carry;
+        r[i + 1] = s1;
+        carry = hi1 + (s1 < lo1 ? 1u : 0u);
+    }
+    for (; i < n; ++i) {
+        u128 p = (u128)a[i] * c + carry;
+        r[i] = (u64)p;
+        carry = (u64)(p >> 64);
+    }
+    return carry;
+}
+
+inline u64 neon_addmul_1(u64 *r, const u64 *a, std::size_t n, u64 c) {
+    const uint64x2_t vc = vdupq_n_u64(c);
+    u64 carry = 0;
+    std::size_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        uint64x2_t va = vld1q_u64(a + i);
+        uint64x2_t vr = vld1q_u64(r + i);
+        uint64x2_t lo, hi;
+        neon_mul64x2(va, vc, lo, hi);
+        u64 lo0 = vgetq_lane_u64(lo, 0), lo1 = vgetq_lane_u64(lo, 1);
+        u64 hi0 = vgetq_lane_u64(hi, 0), hi1 = vgetq_lane_u64(hi, 1);
+        u64 r0 = vgetq_lane_u64(vr, 0), r1 = vgetq_lane_u64(vr, 1);
+        u128 t0 = (u128)lo0 + r0 + carry;
+        r[i] = (u64)t0;
+        carry = hi0 + (u64)(t0 >> 64);
+        u128 t1 = (u128)lo1 + r1 + carry;
+        r[i + 1] = (u64)t1;
+        carry = hi1 + (u64)(t1 >> 64);
+    }
+    for (; i < n; ++i) {
+        u128 p = (u128)a[i] * c + r[i] + carry;
+        r[i] = (u64)p;
+        carry = (u64)(p >> 64);
+    }
+    return carry;
+}
+
+inline u64 neon_submul_1(u64 *r, const u64 *a, std::size_t n, u64 c) {
+    const uint64x2_t vc = vdupq_n_u64(c);
+    u64 carry = 0;
+    std::size_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        uint64x2_t va = vld1q_u64(a + i);
+        uint64x2_t vr = vld1q_u64(r + i);
+        uint64x2_t lo, hi;
+        neon_mul64x2(va, vc, lo, hi);
+        u64 lo0 = vgetq_lane_u64(lo, 0), lo1 = vgetq_lane_u64(lo, 1);
+        u64 hi0 = vgetq_lane_u64(hi, 0), hi1 = vgetq_lane_u64(hi, 1);
+        u64 old0 = vgetq_lane_u64(vr, 0), old1 = vgetq_lane_u64(vr, 1);
+        u64 plo0 = lo0 + carry;
+        u64 phi0 = hi0 + (plo0 < lo0 ? 1u : 0u);
+        r[i] = old0 - plo0;
+        carry = phi0 + (old0 < plo0 ? 1u : 0u);
+        u64 plo1 = lo1 + carry;
+        u64 phi1 = hi1 + (plo1 < lo1 ? 1u : 0u);
+        r[i + 1] = old1 - plo1;
+        carry = phi1 + (old1 < plo1 ? 1u : 0u);
+    }
+    for (; i < n; ++i) {
+        u128 p = (u128)a[i] * c + carry;
+        u64 plo = (u64)p;
+        u64 phi = (u64)(p >> 64);
+        u64 old = r[i];
+        r[i] = old - plo;
+        carry = phi + (old < plo ? 1u : 0u);
+    }
+    return carry;
 }
 #endif
 
@@ -634,11 +949,31 @@ inline Ops externalOps() {
 #if GJ_HAL_X86
 inline u64 t_ifma_mul_1(u64 *r, const u64 *a, std::size_t n, u64 c) { ++stats().mul_1_52; return ifma52_mul_1(r, a, n, c); }
 inline u64 t_ifma_addmul_1(u64 *r, const u64 *a, std::size_t n, u64 c) { ++stats().addmul_1_52; return ifma52_addmul_1(r, a, n, c); }
+inline u64 t_avx512_add_n(u64 *r, const u64 *a, const u64 *b, std::size_t n) { ++stats().add_n; return avx512_add_n(r, a, b, n); }
+inline u64 t_avx512_sub_n(u64 *r, const u64 *a, const u64 *b, std::size_t n) { ++stats().sub_n; return avx512_sub_n(r, a, b, n); }
+inline int t_avx512_cmp(const u64 *a, const u64 *b, std::size_t n) { ++stats().cmp; return avx512_cmp(a, b, n); }
+inline u64 t_avx512_mul_1(u64 *r, const u64 *a, std::size_t n, u64 c) { ++stats().mul_1; return avx512_mul_1(r, a, n, c); }
+inline u64 t_avx512_addmul_1(u64 *r, const u64 *a, std::size_t n, u64 c) { ++stats().addmul_1; return avx512_addmul_1(r, a, n, c); }
+inline u64 t_avx512_submul_1(u64 *r, const u64 *a, std::size_t n, u64 c) { ++stats().submul_1; return avx512_submul_1(r, a, n, c); }
+inline Ops avx512Ops() {
+    Ops o = scalarOps();
+    o.add_n = &t_avx512_add_n;
+    o.sub_n = &t_avx512_sub_n;
+    o.cmp = &t_avx512_cmp;
+    o.mul_1 = &t_avx512_mul_1;
+    o.addmul_1 = &t_avx512_addmul_1;
+    o.submul_1 = &t_avx512_submul_1;
+    return o;
+}
 #endif
 
 #if GJ_HAL_ARM64
 inline u64 t_neon_add_n(u64 *r, const u64 *a, const u64 *b, std::size_t n) { ++stats().add_n; return neon_add_n(r, a, b, n); }
 inline u64 t_neon_sub_n(u64 *r, const u64 *a, const u64 *b, std::size_t n) { ++stats().sub_n; return neon_sub_n(r, a, b, n); }
+inline int t_neon_cmp(const u64 *a, const u64 *b, std::size_t n) { ++stats().cmp; return neon_cmp(a, b, n); }
+inline u64 t_neon_mul_1(u64 *r, const u64 *a, std::size_t n, u64 c) { ++stats().mul_1; return neon_mul_1(r, a, n, c); }
+inline u64 t_neon_addmul_1(u64 *r, const u64 *a, std::size_t n, u64 c) { ++stats().addmul_1; return neon_addmul_1(r, a, n, c); }
+inline u64 t_neon_submul_1(u64 *r, const u64 *a, std::size_t n, u64 c) { ++stats().submul_1; return neon_submul_1(r, a, n, c); }
 #endif
 
 } // namespace detail
@@ -711,17 +1046,12 @@ inline Hal makeHalFromSelection(Selection sel, const Capabilities &c, const Ops 
         return h;
     }
     if (sel.id == BackendId::Avx512Ifma) {
-        if (avx2Provider) {
-            detail::extAvx2Ops() = *avx2Provider;
-            detail::extAvx2Valid() = true;
-            h.ops = detail::externalOps();
-        } else {
-#if GJ_HAL_X86_ASM
-            h.ops = detail::bmi2AdxOps();
+        // AVX-512 64-bit path is self-contained; never reuse the AVX2/gjbin provider.
+#if GJ_HAL_X86
+        h.ops = detail::avx512Ops();
 #else
-            h.ops = detail::scalarOps();
+        h.ops = detail::scalarOps();
 #endif
-        }
 #if GJ_HAL_X86
         if (c.avx512ifma) {
             h.ops.mul_1_52 = &detail::t_ifma_mul_1;
@@ -752,6 +1082,10 @@ inline Hal makeHalFromSelection(Selection sel, const Capabilities &c, const Ops 
         h.ops = detail::scalarOps();
         h.ops.add_n = &detail::t_neon_add_n;
         h.ops.sub_n = &detail::t_neon_sub_n;
+        h.ops.cmp = &detail::t_neon_cmp;
+        h.ops.mul_1 = &detail::t_neon_mul_1;
+        h.ops.addmul_1 = &detail::t_neon_addmul_1;
+        h.ops.submul_1 = &detail::t_neon_submul_1;
         return h;
     }
 #endif

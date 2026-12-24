@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <vector>
 
 typedef uint32_t u32;
@@ -1047,24 +1048,29 @@ struct GpuCtx {
     int n;                 // 当前缓冲能容纳的变换长度
     u32 *dA;               // 3*n
     u32 *dB;               // 3*n  (mul 用)
-    u32 *dTW;              // 3*n  (每素数 n/2 fwd + n/2 inv)
+    u32 *dTW;              // 3*n  (每素数 n/2 fwd + n/2 inv, Montgomery 表)
+    u32 *dTWLegacy;        // 3*n  (per-stage ntt3 回退用的普通域表)
+    int nTwLegacy;
     u64 *dInA, *dInB;      // 输入 limb（设备端，内核不能解引用主机指针）
     int capIn;
     u64 *dLo; u32 *dHi; int capW;
     int *dBar;
     int fastReady;
     int maxNC;
-    GpuCtx() : n(0), dA(0), dB(0), dTW(0), dInA(0), dInB(0), capIn(0),
-               dLo(0), dHi(0), capW(0), fastReady(0), dBar(0), maxNC(0) {}
+    int maxBlocks;
+    int coop;
+    GpuCtx() : n(0), dA(0), dB(0), dTW(0), dTWLegacy(0), nTwLegacy(0),
+               dInA(0), dInB(0), capIn(0),
+               dLo(0), dHi(0), capW(0), fastReady(0), dBar(0), maxNC(0),
+               maxBlocks(0), coop(0) {}
 };
-
-static thread_local GpuCtx *g_ctx = 0;
 
 static void ctxFree(GpuCtx *c) {
     if (!c) return;
     if (c->dA) cudaFree(c->dA);
     if (c->dB) cudaFree(c->dB);
     if (c->dTW) cudaFree(c->dTW);
+    if (c->dTWLegacy) cudaFree(c->dTWLegacy);
     if (c->dInA) cudaFree(c->dInA);
     if (c->dInB) cudaFree(c->dInB);
     if (c->dLo) cudaFree(c->dLo);
@@ -1072,6 +1078,17 @@ static void ctxFree(GpuCtx *c) {
     if (c->dBar) cudaFree(c->dBar);
     delete c;
 }
+
+// One context per thread; thread exit automatically frees that thread's
+// device buffers (gjcuda_release still only releases the current thread).
+struct GpuCtxHolder {
+    GpuCtx *p;
+    GpuCtxHolder() : p(0) {}
+    ~GpuCtxHolder() { if (p) { ctxFree(p); p = 0; } }
+};
+static thread_local GpuCtxHolder g_ctxOwner;
+static std::atomic<unsigned long long> g_releaseGen{1};
+static thread_local unsigned long long g_ctxGen = 1;
 
 static int ensure_buf(u32 **p, size_t elems) {
     if (*p) { cudaFree(*p); *p = 0; }
@@ -1086,6 +1103,7 @@ static int ensure_ctx(GpuCtx *c, int n) {
         if (c->dA) { cudaFree(c->dA); c->dA = 0; }
         if (c->dB) { cudaFree(c->dB); c->dB = 0; }
         if (c->dTW) { cudaFree(c->dTW); c->dTW = 0; }
+        if (c->dTWLegacy) { cudaFree(c->dTWLegacy); c->dTWLegacy = 0; c->nTwLegacy = 0; }
     }
     if (ensure_buf(&c->dA, (size_t)3 * n) != 0) return -4;
     if (ensure_buf(&c->dB, (size_t)3 * n) != 0) return -4;
@@ -1108,20 +1126,61 @@ static int ensure_ctx(GpuCtx *c, int n) {
     }
     if (cudaMemcpy(c->dTW, h.data(), (size_t)3 * n * sizeof(u32), cudaMemcpyHostToDevice) != cudaSuccess)
         return -5;
+    if (!c->dBar) {
+        cudaError_t be = cudaMalloc((void **)&c->dBar, 3 * sizeof(int));
+        if (be != cudaSuccess) { cudaGetLastError(); return -4; }
+        cudaMemset(c->dBar, 0, 3 * sizeof(int));
+    }
+    if (c->coop == 0) {
+        int coop = 0;
+        cudaError_t ce = cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, 0);
+        c->coop = (ce == cudaSuccess && coop != 0) ? 1 : -1;
+        if (ce != cudaSuccess) cudaGetLastError();
+    }
     if (c->maxNC <= 0) {
         int occ = 0, sm = 0;
         cudaError_t oe = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_fast_fused, 256, 0);
         cudaError_t se = cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, 0);
         if (oe != cudaSuccess || se != cudaSuccess || occ <= 0 || sm <= 0) {
             cudaGetLastError();
-            c->maxNC = 8;
+            c->maxBlocks = 0;
+            c->maxNC = 0;
+            c->fastReady = 0;
         } else {
-            int m = (occ * sm) / 3;
-            if (m < 1) m = 1;
+            c->maxBlocks = occ * sm;
+            int m = c->maxBlocks / 3;   // grid.y = 3 primes, all blocks must be resident
             c->maxNC = m;
+            c->fastReady = (c->coop > 0 && c->maxNC > 0) ? 1 : 0;
         }
     }
     c->n = n;
+    return 0;
+}
+
+// ntt3 回退路径用普通域旋转因子（快速路径的表是 Montgomery 域，不能混用）。
+static int ensure_legacy_tw(GpuCtx *c, int n) {
+    if (c->dTWLegacy && c->nTwLegacy == n) return 0;
+    if (c->dTWLegacy) { cudaFree(c->dTWLegacy); c->dTWLegacy = 0; c->nTwLegacy = 0; }
+    if (cudaMalloc((void **)&c->dTWLegacy, (size_t)3 * n * sizeof(u32)) != cudaSuccess) {
+        cudaGetLastError(); return -4;
+    }
+    std::vector<u32> h((size_t)3 * n, 0);
+    for (int p = 0; p < 3; p++) {
+        u32 P = (p == 0 ? BP1 : (p == 1 ? BP2 : BP3)), G = kRoots[p];
+        u32 rn = hostModPow(G, (u64)(P - 1) / (u64)n, P);
+        u32 rinv = hostModPow(rn, (u64)P - 2, P);
+        u32 *f = &h[(size_t)p * n];
+        u32 *iv = f + n / 2;
+        f[0] = 1; iv[0] = 1;
+        for (int k = 1; k < n / 2; k++) {
+            f[k] = (u32)((u64)f[k - 1] * rn % P);
+            iv[k] = (u32)((u64)iv[k - 1] * rinv % P);
+        }
+    }
+    if (cudaMemcpy(c->dTWLegacy, h.data(), (size_t)3 * n * sizeof(u32), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError(); return -5;
+    }
+    c->nTwLegacy = n;
     return 0;
 }
 
@@ -1155,10 +1214,9 @@ static int ntt3(u32 *dX, int n, int logN, const u32 *dTW, bool inv) {
 static int mul_impl_fast(GpuCtx *c, const u64 *a, int la, const u64 *b, int lb,
                          bool square, int n, int logN, u64 *out, int *outLen) {
     int needw = 2 * (la + lb) - 1;
-    if (!c->dBar) {
-        if (cudaMalloc((void **)&c->dBar, 3 * sizeof(int)) != cudaSuccess) return -4;
-    }
-    cudaMemsetAsync(c->dBar, 0, 3 * sizeof(int));
+    if (!c->dBar) return -4;
+    cudaError_t me = cudaMemsetAsync(c->dBar, 0, 3 * sizeof(int));
+    if (me != cudaSuccess) { g_lastErr = (int)me; return -4; }
     u32 s0 = hostModPow((u64)n, (u64)BP1 - 2, BP1);
     u32 s1 = hostModPow((u64)n, (u64)BP2 - 2, BP2);
     u32 s2 = hostModPow((u64)n, (u64)BP3 - 2, BP3);
@@ -1166,14 +1224,33 @@ static int mul_impl_fast(GpuCtx *c, const u64 *a, int la, const u64 *b, int lb,
     int chunks = n / localL;
     int NC = chunks < c->maxNC ? chunks : c->maxNC;
     if (NC < 1) NC = 1;
+    // All blocks of the cooperative grid must fit on the device at once.
+    if (c->coop <= 0 || c->maxNC <= 0 || NC > c->maxNC || 3 * NC > c->maxBlocks)
+        return -30;
     dim3 grid((unsigned)NC, 3, 1);
-    k_fast_fused<<<grid, 256>>>(
-        c->dA, c->dB, c->dInA, la, c->dInB, lb,
-        n, logN, square ? 1 : 0, c->dTW, c->dBar,
-        s0, s1, s2,
-        BNINV[0], BNINV[1], BNINV[2],
-        BR2[0], BR2[1], BR2[2]);
-    { cudaError_t le = cudaGetLastError(); if (le != cudaSuccess) { g_lastErr = (int)le; return -10; } }
+    dim3 block(256, 1, 1);
+    u32 *argA = c->dA, *argB = c->dB;
+    const u64 *argInA = c->dInA, *argInB = c->dInB;
+    int argLa = la, argLb = lb, argN = n, argLogN = logN, argSquare = square ? 1 : 0;
+    const u32 *argTW = c->dTW;
+    int *argBar = c->dBar;
+    u32 argS0 = s0, argS1 = s1, argS2 = s2;
+    u32 argN0 = BNINV[0], argN1 = BNINV[1], argN2 = BNINV[2];
+    u32 argR20 = BR2[0], argR21 = BR2[1], argR22 = BR2[2];
+    void *args[] = {
+        &argA, &argB, &argInA, &argLa, &argInB, &argLb,
+        &argN, &argLogN, &argSquare, &argTW, &argBar,
+        &argS0, &argS1, &argS2, &argN0, &argN1, &argN2,
+        &argR20, &argR21, &argR22
+    };
+    (void)cudaGetLastError();
+    cudaError_t le = cudaLaunchCooperativeKernel((const void *)k_fast_fused, grid, block, args, 0, 0);
+    if (le != cudaSuccess) {
+        cudaGetLastError();
+        if (le == cudaErrorCooperativeLaunchTooLarge) return -30;
+        g_lastErr = (int)le;
+        return -10;
+    }
     int M = needw + 1;
     dim3 gc((unsigned)((needw + 255) / 256), 1, 1);
     k_fast_crt<<<gc, 256>>>(c->dA, n, needw, c->dB);
@@ -1207,10 +1284,16 @@ static int mul_impl(const u64 *a, int la, const u64 *b, int lb, bool square,
     if (logN > MAX_NTT_LOG) return -20;      // 交给 CPU（CPU 同样有 2^21 上限）
     if (n < 4) { n = 4; logN = 2; }
 
-    if (!g_ctx) g_ctx = new GpuCtx();
-    GpuCtx *c = g_ctx;
+    unsigned long long genNow = g_releaseGen.load(std::memory_order_acquire);
+    if (g_ctxGen != genNow) { if (g_ctxOwner.p) { ctxFree(g_ctxOwner.p); g_ctxOwner.p = 0; } g_ctxGen = genNow; }
+    if (!g_ctxOwner.p) g_ctxOwner.p = new GpuCtx();
+    GpuCtx *c = g_ctxOwner.p;
     int rc = ensure_ctx(c, n);
-    if (rc != 0) { g_lastErr = (int)cudaGetLastError(); return rc; }
+    if (rc != 0) {
+        cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) g_lastErr = (int)le;
+        return rc;
+    }
 
     int needIn0 = la > lb ? la : lb;
     if (c->capIn < needIn0) {
@@ -1225,8 +1308,11 @@ static int mul_impl(const u64 *a, int la, const u64 *b, int lb, bool square,
     if (!square) {
         if (cudaMemcpy(c->dInB, b, (size_t)lb * sizeof(u64), cudaMemcpyHostToDevice) != cudaSuccess) return -7;
     }
-    if (n <= (1 << MAX_NTT_LOG)) {
-        int needw = 2 * (la + lb) - 1;
+    int localL = (n < (int)FAST_C) ? n : (int)FAST_C;
+    int chunks = n / localL;
+    int ncTry = chunks < c->maxNC ? chunks : c->maxNC;
+    if (ncTry < 1) ncTry = 1;
+    if (c->fastReady && c->coop > 0 && c->maxNC > 0 && 3 * ncTry <= c->maxBlocks) {
         if (c->capW < needw) {
             if (c->dLo) { cudaFree(c->dLo); c->dLo = 0; }
             if (c->dHi) { cudaFree(c->dHi); c->dHi = 0; }
@@ -1235,30 +1321,35 @@ static int mul_impl(const u64 *a, int la, const u64 *b, int lb, bool square,
                 cudaMalloc((void **)&c->dHi, (size_t)needw * sizeof(u32)) != cudaSuccess) return -4;
             c->capW = needw;
         }
-        return mul_impl_fast(c, a, la, b, lb, square, n, logN, out, outLen);
+        int frc = mul_impl_fast(c, a, la, b, lb, square, n, logN, out, outLen);
+        if (frc != -30) return frc;
+        // Cooperative launch refused (occupancy/race): fall through to the
+        // per-stage ntt3 path instead of spinning on a non-resident grid.
     }
 
+    if (ensure_legacy_tw(c, n) != 0) return -4;
+    const u32 *twLegacy = c->dTWLegacy;
     const int TH = 256;
     int bw = (n + TH - 1) / TH;
     dim3 gw((unsigned)bw, 3, 1);
 
     // load A
     k_load<<<gw, TH>>>(c->dA, n, c->dInA, la);
-    if (cudaGetLastError() != cudaSuccess) { g_lastErr = (int)cudaGetLastError(); return -7; }
+    { cudaError_t le = cudaGetLastError(); if (le != cudaSuccess) { g_lastErr = (int)le; return -7; } }
     if (!square) {
         k_load<<<gw, TH>>>(c->dB, n, c->dInB, lb);
-        if (cudaGetLastError() != cudaSuccess) { g_lastErr = (int)cudaGetLastError(); return -7; }
-        ntt3(c->dA, n, logN, c->dTW, false);
-        ntt3(c->dB, n, logN, c->dTW, false);
+        { cudaError_t le = cudaGetLastError(); if (le != cudaSuccess) { g_lastErr = (int)le; return -7; } }
+        ntt3(c->dA, n, logN, twLegacy, false);
+        ntt3(c->dB, n, logN, twLegacy, false);
     } else {
-        ntt3(c->dA, n, logN, c->dTW, false);
+        ntt3(c->dA, n, logN, twLegacy, false);
     }
     {
         int b = (n + TH - 1) / TH;
         dim3 g((unsigned)b, 3, 1);
         k_point<<<g, TH>>>(c->dA, c->dB, n, square ? 1 : 0);
     }
-    ntt3(c->dA, n, logN, c->dTW, true);
+    ntt3(c->dA, n, logN, twLegacy, true);
 
     cudaError_t se = cudaDeviceSynchronize();
     if (se != cudaSuccess) { g_lastErr = (int)se; cudaGetLastError(); return -8; }
@@ -1354,11 +1445,19 @@ GJBIN_CUDA_API int gjbin_cuda_enabled(void) { return gjbin_cuda_g_enabled; }
 GJBIN_CUDA_API int gjbin_cuda_last_error(void) { return g_lastErr; }
 
 GJBIN_CUDA_API void gjbin_cuda_release(void) {
-    if (g_ctx) { ctxFree(g_ctx); g_ctx = 0; }
+    if (g_ctxOwner.p) { ctxFree(g_ctxOwner.p); g_ctxOwner.p = 0; }
+    g_ctxGen = g_releaseGen.load(std::memory_order_acquire);
+}
+GJBIN_CUDA_API void gjbin_cuda_release_all(void) {
+    // Generation bump: other threads free their context on next call or at thread exit.
+    g_releaseGen.fetch_add(1, std::memory_order_acq_rel);
+    if (g_ctxOwner.p) { ctxFree(g_ctxOwner.p); g_ctxOwner.p = 0; }
+    g_ctxGen = g_releaseGen.load(std::memory_order_acquire);
 }
 
 GJBIN_CUDA_API int gjbin_cuda_mul(const u64 *a, int la, const u64 *b, int lb,
                    u64 *out, int *outLen, int square) {
+    g_lastErr = 0;
     int rc = mul_impl(a, la, b, lb, square != 0, out, outLen);
     if (rc != 0 && g_lastErr == 0) g_lastErr = rc;
     return rc;
@@ -1367,6 +1466,7 @@ GJBIN_CUDA_API int gjbin_cuda_mul(const u64 *a, int la, const u64 *b, int lb,
 /* 不受总开关限制的显式乘法（Gpu::Mul 用） */
 GJBIN_CUDA_API int gjbin_cuda_mul_direct(const u64 *a, int la, const u64 *b, int lb,
                           u64 *out, int *outLen, int square) {
+    g_lastErr = 0;
     int rc = mul_impl(a, la, b, lb, square != 0, out, outLen);
     if (rc != 0 && g_lastErr == 0) g_lastErr = rc;
     return rc;
@@ -1380,12 +1480,13 @@ GJBIN_CUDA_API int gjbin_cuda_batch_mul(const u64 *A, const int *la, const u64 *
     (void)n;
     if (jobs <= 0 || !A || !B || !la || !lb || !out || !outLens) return -2;
     if (lda <= 0 || ldb <= 0 || ldo <= 0) return -2;
+    g_lastErr = 0;
     int done = 0;
     for (int j = 0; j < jobs; j++) {
         int ol = 0;
         int rc = mul_impl(A + (size_t)j * lda, la[j], B + (size_t)j * ldb, lb[j],
                           square != 0, out + (size_t)j * ldo, &ol);
-        if (rc != 0) { g_lastErr = rc; return rc; }
+        if (rc != 0) { if (g_lastErr == 0) g_lastErr = rc; return rc; }
         outLens[j] = ol;
         done++;
     }

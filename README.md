@@ -40,10 +40,10 @@ g++ -O2 -std=c++11 -I . your.cpp -o demo
 | `port/` | 平台适配、策略与进制转换相关头文件及测试源码（GJ-PORT）。 |
 | `isa/` | 软件指令集/虚拟机的接口头文件、测试源码与 v0.1 文档（GJ-ISA）。 |
 | `jit/` | 模板 JIT 相关头文件、测试与基准源码（GJ-JIT）。 |
-| `ir/` | 中间表示头文件、`gjc` 驱动、测试与示例 `.gjir`（GJ-IR）。 |
-| `hal/` | 硬件抽象层头文件、与 `gjbin` 的适配、测试与基准源码（GJ-HAL）。 |
-| `par/` | 任务图调度、并行 Karatsuba/NTT 及 IR 适配层源码与测试（GJ-PAR）。 |
-| `gen/` | 将固定参数的 NTT 展开为 GJ-IR 的生成器与测试（GJ-GEN；当前实现支持 `n=2/4/8`）。 |
+| `ir/` | 中间表示头文件、`gjc` 驱动、测试与示例 `.gjir`（GJ-IR；支持 SSA 文本 IR、解析/验证/构建/优化、`limb`/`mem` 类型与扩展测试）。 |
+| `hal/` | 硬件抽象层 v0.4 头文件：标量 / base / BMI2+ADX / AVX2 / AVX-512 / IFMA52 / NEON limb 原语、运行期检测与强制切换、与 `gjbin` 的适配、测试与基准源码（GJ-HAL）。 |
+| `par/` | 任务图调度、并行 Karatsuba/NTT、IR 适配层，以及 `gj_par_steal.h` 工作窃取线程池扩展与测试（GJ-PAR）。 |
+| `gen/` | 将参数化 NTT/公式展开为 GJ-IR 的生成器、扩展测试与性能 harness（GJ-GEN；NTT 支持 `n=2..64`，含固定输入、运行期输入、循环/内存形式及通用公式模板）。 |
 | `v10/` | GJ-DSL、GJB 容器、`gjc_v10` 驱动、测试、示例 `.gj` 与打包脚本（GJ v1.0）。DSL 目前只支持不带分支/循环/递归/输入/除法的直线子集。 |
 | `p4/` | GJ-DSL P4 运行期与 x86-64 直线 JIT 原型：支持运行期 bigint 参数、函数调用、可重复执行与 Auto/Jit/Interp 模式，含 CLI、测试、示例和 CLI 测试脚本。不含控制流/递归；JIT 未在非 x86-64 平台验证。 |
 | `LICENSE` | MIT 许可证。 |
@@ -88,10 +88,15 @@ all basic checks passed (15 checks)
 
 ## 目前验证到什么程度
 
-- 本次更新对仓库内的 `dashu_bin.h`（1,053,381 字节）重新用 g++ 16.2（C++11，`-O2`）编译并运行了 `examples/quickstart.cpp` 和 `tests/test_basic.cpp`，均通过。
+- 本次更新对仓库内的 `dashu_bin.h`（1,106,962 字节）重新用 g++ 16.2（C++11，`-O2`）编译并运行了 `examples/quickstart.cpp` 和 `tests/test_basic.cpp`，均通过。
 - `p4/gj_dsl_runtime.h` 已同步到最新版本。`p4/gj_p4_test.cpp` 在 g++ 16.2（C++17，`-O2`）下编译运行通过，输出为 `P4 runtime tests: checks=214 fails=0`；重新编译的 `gjr_p4.cpp` 运行 `p4/gj_p4_cli_test.ps1`，输出为 `P4 CLI tests: checks=42 fails=0`。本次没有复跑 `gjr_p4.cpp` 的性能基准。
-- `dashu_bin_cuda.cu` 之前只用 CUDA 13.4 的 `nvcc -c ... -arch=sm_120` 编译成目标文件成功；尚未做链接和 GPU 运行验证，因此 GPU 路径是否可用没有确认。
-- `asm/`、`port/`、`isa/`、`jit/`、`ir/`、`hal/`、`par/`、`gen/`、`v10/`、`p4/` 是开发阶段整理的源码快照。除上面单独写明的 `p4/gj_p4_test.cpp` 外，本次更新没有逐项重新编译或复跑，因此不在这里给出统一的“已全部通过”结论。
+- `gen/` 三个测试/基准在 g++ 16.2（C++17，`-O2`）下通过：`gj_gen_test.cpp` 输出 `GJ_GEN_TEST OK checks=1652 fails=0`，`gj_gen_ext_test.cpp` 输出 `GJ_GEN_EXT_TEST checks=18 fails=0`，`gj_gen_harness.cpp` 输出 `GJ_GEN_HARNESS checks=69 fails=0`。
+- `ir/` 测试通过：`gj_ir_test.cpp` 输出 `GJ_IR_V03 OK fails=0 checks=160`，`gj_ir_ext_test.cpp` 输出 `IR_EXT_TEST checks=84 fails=0`。
+- `hal/gj_hal_test.cpp` 在禁用可选 GMP 对照、链接 `asm/gj_asm_x86_64.S` 的条件下编译运行通过，输出 `GJ_HAL_V04 OK fails=0 checks=1832 auto=avx2`；本机没有 AVX-512 IFMA 与 NEON，相关后端明确报告 unavailable，未做伪测。
+- `par/gj_par_ext_test.cpp`（工作窃取线程池与 SIMD 扩展）在 g++ 16.2（C++17，`-O2`）下运行通过，输出 `STEAL_TEST fails=0 tasks=1000`。
+- `isa/` 测试通过：`gj_isa_test.cpp` 输出 `GJ-ISA ALL OK fails=0`，`gj_isa_v02_test.cpp` 输出 `GJ_ISA_V02 OK fails=0 cases=160`。
+- `dashu_bin_cuda.cu` 本次用 CUDA 13.4 的 `nvcc -c -O2 -std=c++17 -arch=sm_120` 编译成目标文件成功；尚未做链接和 GPU 运行验证，因此 GPU 路径是否可用没有确认。
+- `asm/`、`port/`、`jit/`、`v10/` 等其余目录是开发阶段整理的源码快照；除上面写明的测试外，本次没有逐项单独复跑，因此不在这里给出统一的“已全部通过”结论。
 - 本次更新没有做整体性能对比；仓库不提供“全面超过某库”之类的性能结论。部分模块文档中的数字只是开发阶段特定平台、特定规模下的记录。
 - `dashu_bin.h` 中部分中文注释存在历史编码混杂（乱码），源码未改写，不影响本次编译运行。
 

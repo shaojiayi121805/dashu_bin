@@ -117,6 +117,7 @@ int  gjcuda_batch_mul(const unsigned *A, const int *la, const unsigned *B, const
                       unsigned *out, int ldo, int *outLens);
 int  gjcuda_last_error(void);
 void gjcuda_release(void);
+void gjcuda_release_all(void);
 extern int gjcuda_g_enabled;       
 int  gjcuda_set_enabled(int on);
 int  gjcuda_enabled(void);
@@ -133,24 +134,72 @@ namespace gjbin {
 struct GJPoolCache {
     struct Block { void *p; size_t bytes; };
     std::vector<Block> c;
-    ~GJPoolCache() { for (size_t i = 0; i < c.size(); i++) ::operator delete(c[i].p); }
+    void release() noexcept {
+        for (size_t i = 0; i < c.size(); i++) ::operator delete(c[i].p);
+        c.clear();
+    }
+    ~GJPoolCache() { release(); }
 };
+// Heap-owned TLS cache with a separate trivial TLS slot. The cache is freed
+// before the slot dies; if another thread_local destructor calls dealloc after
+// that, cache() can safely rebuild instead of touching a destroyed vector.
+inline GJPoolCache *&gjPoolCacheSlot() {
+    static thread_local GJPoolCache *p = nullptr;
+    return p;
+}
+inline bool &gjPoolCacheDead() {
+    static thread_local bool dead = false;
+    return dead;
+}
+struct GJPoolCacheCleanup {
+    ~GJPoolCacheCleanup() {
+        GJPoolCache *&slot = gjPoolCacheSlot();
+        if (slot) { delete slot; slot = nullptr; }
+        gjPoolCacheDead() = true;
+    }
+};
+inline GJPoolCache &gjPoolCacheGet() {
+    GJPoolCache *&slot = gjPoolCacheSlot();
+    if (!slot) {
+        slot = new GJPoolCache();
+        if (!gjPoolCacheDead()) {
+            static thread_local GJPoolCacheCleanup cleanup;
+            (void)cleanup;
+        }
+    }
+    return *slot;
+}
 struct GJPool {
-    static GJPoolCache &cache() { static thread_local GJPoolCache cc; return cc; }
+    static GJPoolCache &cache() { return gjPoolCacheGet(); }
     static void *alloc(size_t bytes) {
+        if (bytes == 0) bytes = 1;
         GJPoolCache &cc = cache();
         for (size_t i = 0; i < cc.c.size(); i++) if (cc.c[i].bytes == bytes) {
             void *p = cc.c[i].p; cc.c[i] = cc.c.back(); cc.c.pop_back(); return p;
         }
         return ::operator new(bytes);
     }
-    static void dealloc(void *p, size_t bytes) {
-        GJPoolCache &cc = cache();
-        size_t total = 0;
-        for (size_t i = 0; i < cc.c.size(); i++) total += cc.c[i].bytes;
-        if (cc.c.size() < 48 && total + bytes <= (size_t)1024 * 1024 * 1024) {
-            GJPoolCache::Block b; b.p = p; b.bytes = bytes; cc.c.push_back(b);
-        } else ::operator delete(p);
+    static void dealloc(void *p, size_t bytes) noexcept {
+        if (!p) return;
+        try {
+            if (bytes != 0 && bytes <= (size_t)1024 * 1024 * 1024) {
+                GJPoolCache &cc = cache();
+                if (cc.c.size() < 48) {
+                    size_t total = 0;
+                    for (size_t i = 0; i < cc.c.size(); i++) {
+                        if (cc.c[i].bytes > (size_t)1024 * 1024 * 1024 - total) { total = (size_t)1024 * 1024 * 1024 + 1; break; }
+                        total += cc.c[i].bytes;
+                    }
+                    if (total + bytes <= (size_t)1024 * 1024 * 1024) {
+                        GJPoolCache::Block b; b.p = p; b.bytes = bytes; cc.c.push_back(b);
+                        return;
+                    }
+                }
+            }
+        } catch (...) {
+            // Allocation failure while caching must not leak the caller's block.
+        }
+        ::operator delete(p);
     }
 };
 template<class T> struct GJPoolAlloc {
@@ -158,7 +207,10 @@ template<class T> struct GJPoolAlloc {
     GJPoolAlloc() noexcept {}
     template<class U> GJPoolAlloc(const GJPoolAlloc<U>&) noexcept {}
     template<class U> struct rebind { typedef GJPoolAlloc<U> other; };
-    T *allocate(size_t n) { return (T*)GJPool::alloc(n * sizeof(T)); }
+    T *allocate(size_t n) {
+        if (n > (size_t)-1 / sizeof(T)) throw std::bad_array_new_length();
+        return (T*)GJPool::alloc(n * sizeof(T));
+    }
     void deallocate(T *p, size_t n) noexcept { GJPool::dealloc((void*)p, n * sizeof(T)); }
     void construct(T *p) { ::new((void*)p) T; }
     template<class U, class... A> void construct(U *p, A&&...a) { ::new((void*)p) U(std::forward<A>(a)...); }
@@ -393,12 +445,14 @@ inline BigInt one()  { return BigInt(1); }
 inline BigInt two()  { return BigInt(2); }
 
  
-inline void checkCap(int need, const char *what) {
-#if GJ_UNLIMITED_PRECISION
-    if (need < 0)
+#ifndef GJ_HARD_MAX_LIMBS
+#define GJ_HARD_MAX_LIMBS 0x3fffffff
+#endif
+inline void checkCap(long long need, const char *what) {
+    if (need < 0 || need > (long long)GJ_HARD_MAX_LIMBS)
         throw std::overflow_error(std::string("GJDJF: size overflow (") + what + ")");
-#else
-    if (need + 2 >= BigInt::CAP)
+#if !GJ_UNLIMITED_PRECISION
+    if (need + 2 >= (long long)BigInt::CAP)
         throw std::overflow_error(std::string("GJDJF: overflow (") + what + ")");
 #endif
 }
@@ -824,6 +878,10 @@ inline u32 pwmod(u64 a, u64 e) {
 #define GJ_CPU_THREADS 0
 #endif
 inline bool &noParFlag() { static thread_local bool v = false; return v; }
+// True while the current thread is inside a CpuPool run: either the waiting
+// caller executing its own slice, or a worker executing a queued task.
+// Nested runs fall back to the serial path instead of deadlocking on runMutex.
+inline bool &inCpuPoolCall() { static thread_local bool v = false; return v; }
 struct CpuTask { int tid; int nt; std::function<void(int,int)> fn; };
 struct CpuPool {
     int nt;
@@ -833,7 +891,8 @@ struct CpuPool {
     std::deque<CpuTask> q;
     std::atomic<int> remain;
     bool stop;
-    CpuPool() : nt(1), remain(0), stop(false) {
+    std::exception_ptr workerError;
+    CpuPool() : nt(1), remain(0), stop(false), workerError(nullptr) {
         unsigned hc = std::thread::hardware_concurrency();
         int n = (int)hc;
 #if GJ_CPU_THREADS > 0
@@ -853,8 +912,16 @@ struct CpuPool {
                         if (stop && q.empty()) return;
                         tk = std::move(q.front()); q.pop_front();
                     }
-                    tk.fn(tk.tid, tk.nt);
-                    int r = remain.fetch_sub(1);
+                    bool old = inCpuPoolCall();
+                    inCpuPoolCall() = true;
+                    try {
+                        tk.fn(tk.tid, tk.nt);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk2(m);
+                        if (!workerError) workerError = std::current_exception();
+                    }
+                    inCpuPoolCall() = old;
+                    int r = remain.fetch_sub(1, std::memory_order_acq_rel);
                     if (r == 1) { std::lock_guard<std::mutex> lk2(m); cvDone.notify_all(); }
                 }
             });
@@ -867,26 +934,51 @@ struct CpuPool {
     }
     template<class F>
     void run(int total, const F &f, bool force = false) {
-        if (nt <= 1 || noParFlag() || (!force && total < 16384)) { f(0, 1); return; }
+        if (nt <= 1 || noParFlag() || inCpuPoolCall() || (!force && total < 16384)) { f(0, 1); return; }
         std::lock_guard<std::mutex> runLk(runMutex);
-        remain.store(nt - 1);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            workerError = nullptr;
+        }
+        remain.store(nt - 1, std::memory_order_release);
         std::function<void(int,int)> fn(f);
         {
             std::lock_guard<std::mutex> lk(m);
             for (int t = 1; t < nt; t++) { CpuTask tk; tk.tid = t; tk.nt = nt; tk.fn = fn; q.push_back(tk); }
         }
         cvTask.notify_all();
-        f(0, nt);
+        bool old = inCpuPoolCall();
+        inCpuPoolCall() = true;
+        try {
+            f(0, nt);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(m);
+            if (!workerError) workerError = std::current_exception();
+        }
+        inCpuPoolCall() = old;
         std::unique_lock<std::mutex> lk(m);
-        cvDone.wait(lk, [this]() { return remain.load() == 0; });
+        cvDone.wait(lk, [this]() { return remain.load(std::memory_order_acquire) == 0; });
+        std::exception_ptr err = workerError;
+        workerError = nullptr;
+        lk.unlock();
+        if (err) std::rethrow_exception(err);
     }
 };
 inline CpuPool &cpuPool() { static CpuPool p; return p; }
 template<class F>
-inline void cpuParFor(int total, const F &f) { cpuPool().run(total, f); }
+inline void cpuParFor(int total, const F &f) {
+    if (inCpuPoolCall()) { f(0, 1); return; }
+    cpuPool().run(total, f);
+}
 template<class F>
-inline void cpuParForForce(int total, const F &f) { cpuPool().run(total, f, true); }
-inline void parRunCb(int total, const std::function<void(int,int)> &f) { cpuPool().run(total, [&](int tid, int nt){ f(tid, nt); }, true); }
+inline void cpuParForForce(int total, const F &f) {
+    if (inCpuPoolCall()) { f(0, 1); return; }
+    cpuPool().run(total, f, true);
+}
+inline void parRunCb(int total, const std::function<void(int,int)> &f) {
+    if (inCpuPoolCall()) { f(0, 1); return; }
+    cpuPool().run(total, [&](int tid, int nt){ f(tid, nt); }, true);
+}
 template<u32 P, u32 G>
 struct Engine {
     int n;
@@ -902,29 +994,37 @@ struct Engine {
     static inline u32 mulm(u32 a, u32 b) { return (u32)((u64)a * b % P); }
 
     void build(int n_) {
-        if (n == n_) return;
+        const size_t half = (size_t)(n_ >> 1);
+        const bool wantCached = (n_ <= GJ_NTT_CACHE_LIMIT);
+        if (n == n_) {
+            if (wantCached && cached && w.size() == half && iw.size() == half) return;
+            if (!wantCached && !cached && w.empty() && iw.empty()) return;
+        }
         n = n_;
         logn = 0;
         while ((1 << logn) < n) logn++;
         invn = pwmod<P>((u64)n, (u64)P - 2);
-        cached = (n <= GJ_NTT_CACHE_LIMIT);
+        cached = wantCached;
         if (!cached) {
             u32vec().swap(w);
             u32vec().swap(iw);
             return;
         }
-        int half = n >> 1;
-        w.assign((std::size_t)half, 1);
-        iw.assign((std::size_t)half, 1);
+        w.assign(half, 1);
+        iw.assign(half, 1);
         u32 wn  = pwmod<P>((u64)G, ((u64)P - 1) / (u64)n);
         u32 iwn = pwmod<P>((u64)wn, (u64)P - 2);
         u32 x = 1, y = 1;
-        for (int i = 0; i < half; i++) {
-            w[(std::size_t)i] = x;
-            iw[(std::size_t)i] = y;
+        for (size_t i = 0; i < half; i++) {
+            w[i] = x;
+            iw[i] = y;
             x = (u32)((u64)x * wn  % P);
             y = (u32)((u64)y * iwn % P);
         }
+    }
+    bool hasTables() const {
+        const size_t half = (size_t)(n >> 1);
+        return cached && w.size() == half && iw.size() == half;
     }
 
      
@@ -1134,7 +1234,7 @@ struct Engine {
     }
      
     void forward(u32 *a) const {
-        if (!cached) {
+        if (!hasTables()) {
             for (int len = n; len >= 2; len >>= 1) {
                 int half = len >> 1;
                 u32 wn = pwmod<P>((u64)G, ((u64)P - 1) / (u64)len);
@@ -1159,7 +1259,7 @@ struct Engine {
 
      
     void inverse(u32 *a) const {
-        if (!cached) {
+        if (!hasTables()) {
             for (int len = 2; len <= n; len <<= 1) {
                 int half = len >> 1;
                 u32 wn  = pwmod<P>((u64)G, ((u64)P - 1) / (u64)len);
@@ -1197,8 +1297,10 @@ inline Pool &pool() { static thread_local Pool p; return p; }
 struct PoolRelease {
     struct Guard {
         bool *flag;
-        explicit Guard(bool *f) : flag(f) {}
+        explicit Guard(bool *f) : flag(f) { if (flag) *flag = true; }
         ~Guard() { if (flag) *flag = false; }
+        Guard(const Guard&) = delete;
+        Guard &operator=(const Guard&) = delete;
     };
 };
 
@@ -1293,21 +1395,34 @@ inline BigInt mulSchool(const BigInt &a, const BigInt &b) {
 
 namespace GJ_ {
 
-inline bool cudaSwitchOn() { return gjcuda_enabled() != 0; }
-inline void cudaSetSwitch(bool on) { gjcuda_set_enabled(on ? 1 : 0); }
-
- 
 struct CudaState {
-    int probed;      
-    int usable;      
-    int fails;       
-    CudaState() : probed(0), usable(0), fails(0) {}
+    int probed;
+    int usable;
+    int fails;
+    int seenOn;
+    CudaState() : probed(0), usable(0), fails(0), seenOn(0) {}
 };
 inline CudaState &cudaState() { static thread_local CudaState s; return s; }
+inline void cudaResetState() {
+    CudaState &s = cudaState();
+    s.probed = 0; s.usable = 0; s.fails = 0; s.seenOn = 0;
+}
+inline bool cudaSwitchOn() { return gjcuda_enabled() != 0; }
+inline void cudaSetSwitch(bool on) {
+    gjcuda_set_enabled(on ? 1 : 0);
+    cudaResetState();
+}
 
 inline bool cudaUsable() {
-    if (!cudaSwitchOn()) return false;
     CudaState &s = cudaState();
+    if (!cudaSwitchOn()) {
+        s.seenOn = 0; s.probed = 0; s.usable = 0; s.fails = 0;
+        return false;
+    }
+    if (!s.seenOn) {
+        // First use, or the switch was turned off since the last failure.
+        s.seenOn = 1; s.probed = 0; s.usable = 0; s.fails = 0;
+    }
     if (!s.probed) {
         s.probed = 1;
         s.usable = (gjcuda_probe() == 0) ? 1 : 0;
@@ -1318,43 +1433,50 @@ inline bool cudaUsable() {
 inline bool cudaMulLimbs(const BigInt &a, const BigInt &b, bool square, BigInt &out) {
     if (!cudaUsable()) return false;
     int la = BigInt::Priv::L(a), lb = BigInt::Priv::L(b);
-    int need = la + lb;
-    int n = 1;
-    while (n < need) n <<= 1;
-    ensure(BigInt::Priv::D(out), (std::size_t)need + 8);
+    long long needLL = (long long)la + (long long)lb;
+    if (needLL <= 0 || needLL > (long long)GJ_HARD_MAX_LIMBS) return false;
+    int need = (int)needLL;
+    BigInt tmp;
+    ensure(BigInt::Priv::D(tmp), (std::size_t)need + 8);
     int outLen = 0;
     int rc = gjcuda_mul(&BigInt::Priv::D(a)[1], la, &BigInt::Priv::D(b)[1], lb,
-                        &BigInt::Priv::D(out)[1], &outLen, square ? 1 : 0);
+                        &BigInt::Priv::D(tmp)[1], &outLen, square ? 1 : 0);
     CudaState &st = cudaState();
-    if (rc != 0 || outLen <= 0 || outLen > n) {        if (++st.fails >= 3) st.usable = 0;
+    if (rc != 0 || outLen <= 0 || outLen > need) {
+        if (++st.fails >= 3) st.usable = 0;
         return false;
     }
     st.fails = 0;
-    BigInt::Priv::L(out) = outLen;
-    trim(out);
-    BigInt::Priv::N(out) = (BigInt::Priv::N(a) != BigInt::Priv::N(b)) && !out.isZero();
+    BigInt::Priv::L(tmp) = outLen;
+    trim(tmp);
+    BigInt::Priv::N(tmp) = (BigInt::Priv::N(a) != BigInt::Priv::N(b)) && !tmp.isZero();
+    out = std::move(tmp);
     return true;
 }
 
 inline bool cudaMulLimbsHigh(const BigInt &a, const BigInt &b, bool square, int drop, BigInt &out) {
     if (!cudaUsable()) return false;
     int la = BigInt::Priv::L(a), lb = BigInt::Priv::L(b);
-    int need = la + lb;
+    long long needLL = (long long)la + (long long)lb;
+    if (needLL <= 0 || needLL > (long long)GJ_HARD_MAX_LIMBS) return false;
+    int need = (int)needLL;
     if (drop < 0 || drop >= need) return false;
     int outp = need - drop + 3;
-    ensure(BigInt::Priv::D(out), (std::size_t)(need - drop) + 8);
+    BigInt tmp;
+    ensure(BigInt::Priv::D(tmp), (std::size_t)(need - drop) + 8);
     int outLen = 0;
     int rc = gjcuda_mul_high(&BigInt::Priv::D(a)[1], la, &BigInt::Priv::D(b)[1], lb,
-                             &BigInt::Priv::D(out)[1], &outLen, drop, square ? 1 : 0);
+                             &BigInt::Priv::D(tmp)[1], &outLen, drop, square ? 1 : 0);
     CudaState &st = cudaState();
     if (rc != 0 || outLen <= 0 || outLen > outp) {
         if (++st.fails >= 3) st.usable = 0;
         return false;
     }
     st.fails = 0;
-    BigInt::Priv::L(out) = outLen;
-    trim(out);
-    BigInt::Priv::N(out) = (BigInt::Priv::N(a) != BigInt::Priv::N(b)) && !out.isZero();
+    BigInt::Priv::L(tmp) = outLen;
+    trim(tmp);
+    BigInt::Priv::N(tmp) = (BigInt::Priv::N(a) != BigInt::Priv::N(b)) && !tmp.isZero();
+    out = std::move(tmp);
     return true;
 }}  
 #endif
@@ -2703,7 +2825,6 @@ inline BigInt mulCore(const BigInt &a, const BigInt &b, bool square) {
 
     Pool &pl = pool();
     bool usePool = !pl.busy;
-    if (usePool) pl.busy = true;
     PoolRelease::Guard guard(usePool ? &pl.busy : 0);
     u32vec lA, lB, lR1, lR2;
     u32vec &A  = usePool ? pl.A  : lA;
@@ -7689,6 +7810,7 @@ struct GjAlloc {
     GjAlloc() noexcept {}
     template<class U> GjAlloc(const GjAlloc<U>&) noexcept {}
     T *allocate(size_t n) {
+        if (n > (size_t)-1 / sizeof(T)) throw std::bad_array_new_length();
         size_t bytes = (n ? n : 1) * sizeof(T);
 #if defined(_WIN64) && (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__)
         if (bytes >= 8) {
@@ -7928,6 +8050,7 @@ int  gjbin_cuda_batch_mul(const uint64_t *A, const int *la, const uint64_t *B, c
                           uint64_t *out, int ldo, int *outLens);
 int  gjbin_cuda_last_error(void);
 void gjbin_cuda_release(void);
+void gjbin_cuda_release_all(void);
 extern int gjbin_cuda_g_enabled;
 int  gjbin_cuda_set_enabled(int on);
 int  gjbin_cuda_enabled(void);
@@ -13653,18 +13776,51 @@ __asm__(
 "push rdi\n"
 "push rsi\n"
 "push r12\n"
+"push r13\n"
+"push r14\n"
+"push r15\n"
+"sub rsp, 8\n"
 "mov rdi, rcx\n"
 "mov rsi, r8\n"
 "mov r12, rdx\n"
 "sub r12, r9\n"
-"mov r10, qword ptr [rsp+80]\n"
-"mov r11, qword ptr [rsp+88]\n"
+"mov r10, qword ptr [rsp+112]\n"
+"mov r11, qword ptr [rsp+120]\n"
 "lea rbp, [r10 + r11*8]\n"
 "mov rbx, -1\n"
 "mov rcx, r9\n"
+"mov r13, rcx\n"
+"shr r13, 2\n"
+"mov r14, rcx\n"
+"and r14, 3\n"
+"mov rcx, r12\n"
+"mov r15, rcx\n"
+"shr r15, 2\n"
+"and rcx, 3\n"
+"mov qword ptr [rsp], rcx\n"
+"mov rcx, r13\n"
 "xor eax, eax\n"
 "stc\n"
-"jrcxz .Lkf_p2pre\n"
+"jrcxz .Lkf_p1_init_zero\n"
+"jmp .Lkf_p1_4\n"
+".Lkf_p1_init_zero:\n"
+"jmp .Lkf_p1_rem_entry\n"
+".Lkf_p1_4:\n"
+"mov rdx, qword ptr [rsi+0]\n" "not rdx\n" "mov rax, qword ptr [rdi+0]\n" "adcx rax, rdx\n" "mov rdx, qword ptr [r10+0]\n" "adox rdx, rax\n" "mov qword ptr [r10+0], rdx\n"
+"mov rdx, qword ptr [rsi+8]\n" "not rdx\n" "mov rax, qword ptr [rdi+8]\n" "adcx rax, rdx\n" "mov rdx, qword ptr [r10+8]\n" "adox rdx, rax\n" "mov qword ptr [r10+8], rdx\n"
+"mov rdx, qword ptr [rsi+16]\n" "not rdx\n" "mov rax, qword ptr [rdi+16]\n" "adcx rax, rdx\n" "mov rdx, qword ptr [r10+16]\n" "adox rdx, rax\n" "mov qword ptr [r10+16], rdx\n"
+"mov rdx, qword ptr [rsi+24]\n" "not rdx\n" "mov rax, qword ptr [rdi+24]\n" "adcx rax, rdx\n" "mov rdx, qword ptr [r10+24]\n" "adox rdx, rax\n" "mov qword ptr [r10+24], rdx\n"
+"lea rdi, [rdi+32]\n"
+"lea rsi, [rsi+32]\n"
+"lea r10, [r10+32]\n"
+"lea rcx, [rcx-1]\n"
+"jrcxz .Lkf_p1_main_done\n"
+"jmp .Lkf_p1_4\n"
+".Lkf_p1_main_done:\n"
+"jmp .Lkf_p1_rem_entry\n"
+".Lkf_p1_rem_entry:\n"
+"mov rcx, r14\n"
+"jrcxz .Lkf_p2_entry\n"
 ".Lkf_p1:\n"
 "mov rdx, qword ptr [rsi]\n"
 "not rdx\n"
@@ -13677,14 +13833,29 @@ __asm__(
 "lea rsi, [rsi+8]\n"
 "lea r10, [r10+8]\n"
 "lea rcx, [rcx-1]\n"
-"jrcxz .Lkf_p2start\n"
+"jrcxz .Lkf_p2_entry\n"
 "jmp .Lkf_p1\n"
-".Lkf_p2pre:\n"
-"mov rcx, r12\n"
-"jrcxz .Lkf_done_loop\n"
-"jmp .Lkf_p2\n"
-".Lkf_p2start:\n"
-"mov rcx, r12\n"
+".Lkf_p2_entry:\n"
+"mov rbx, -1\n"
+"mov rcx, r15\n"
+"jrcxz .Lkf_p2_zero\n"
+"jmp .Lkf_p2_4\n"
+".Lkf_p2_zero:\n"
+"jmp .Lkf_p2_rem_entry\n"
+".Lkf_p2_4:\n"
+"mov rax, qword ptr [rdi+0]\n" "adcx rax, rbx\n" "mov rdx, qword ptr [r10+0]\n" "adox rdx, rax\n" "mov qword ptr [r10+0], rdx\n"
+"mov rax, qword ptr [rdi+8]\n" "adcx rax, rbx\n" "mov rdx, qword ptr [r10+8]\n" "adox rdx, rax\n" "mov qword ptr [r10+8], rdx\n"
+"mov rax, qword ptr [rdi+16]\n" "adcx rax, rbx\n" "mov rdx, qword ptr [r10+16]\n" "adox rdx, rax\n" "mov qword ptr [r10+16], rdx\n"
+"mov rax, qword ptr [rdi+24]\n" "adcx rax, rbx\n" "mov rdx, qword ptr [r10+24]\n" "adox rdx, rax\n" "mov qword ptr [r10+24], rdx\n"
+"lea rdi, [rdi+32]\n"
+"lea r10, [r10+32]\n"
+"lea rcx, [rcx-1]\n"
+"jrcxz .Lkf_p2_main_done\n"
+"jmp .Lkf_p2_4\n"
+".Lkf_p2_main_done:\n"
+"jmp .Lkf_p2_rem_entry\n"
+".Lkf_p2_rem_entry:\n"
+"mov rcx, qword ptr [rsp]\n"
 "jrcxz .Lkf_done_loop\n"
 ".Lkf_p2:\n"
 "mov rax, qword ptr [rdi]\n"
@@ -13709,6 +13880,10 @@ __asm__(
 "add r10, 8\n"
 "jmp .Lkf_prop\n"
 ".Lkf_done:\n"
+"add rsp, 8\n"
+"pop r15\n"
+"pop r14\n"
+"pop r13\n"
 "pop r12\n"
 "pop rsi\n"
 "pop rdi\n"
@@ -16259,8 +16434,32 @@ inline void sqrRaw(const u64 *a, size_t n, u64 *r) {
 #define GJBIN_SQR_KARA_THRESH 56
 #endif
 #ifndef GJBIN_NTT_THRESH
-#define GJBIN_NTT_THRESH 1024
+// Microbench (2026-12-24): NTT loses to Toom/Karatsuba below ~2048 limbs
+// (e.g. 1024-balance 114us vs 92us without NTT); AVX2 FFT takes over at 2048+.
+// Routing [1024,2048) to NTT slowed both standalone mul and GCD matrix products.
+#define GJBIN_NTT_THRESH 2048
 #endif   // NTT �����ż�: �ﵽ����ɴ���ģ�;����Ƿ��� NTT
+
+// AVX2 double-FFT multiplication (17-bit digits, radix-4 DIF/DIT, half-size real inverse).
+// Guarded at runtime by gjcpu::hasAvx2() and by the calibrated cost model in gjfft::fftWins().
+#ifndef GJBIN_FFT_THRESH
+// Single-thread crossover measured on i5-12600KF: Toom beats FFT below ~1550
+// limbs, FFT wins from ~1600 up (18-bit digits make 1600..2304 use N=16384).
+#define GJBIN_FFT_THRESH 1550
+#endif
+#ifndef GJBIN_FFT_MAX_N
+// 17-bit digits stay exact up to N=262144 (all-ones worst case coefficient
+// < 2^51, verified against GMP); beyond that fall back to NTT/Toom.
+#define GJBIN_FFT_MAX_N 262144
+#endif
+#ifndef GJBIN_DISABLE_FFT_AVX2
+#define GJBIN_DISABLE_FFT_AVX2 0
+#endif
+#if !GJBIN_DISABLE_FFT_AVX2 && (defined(__x86_64__) || defined(__amd64__)) && (defined(__GNUC__) || defined(__clang__))
+#define GJBIN_HAVE_FFT_AVX2 1
+#else
+#define GJBIN_HAVE_FFT_AVX2 0
+#endif
 
 namespace gjmul {
 
@@ -16538,16 +16737,42 @@ inline void tvEval(const u64 *a, size_t na, size_t t, int point, u64 *out, size_
         }
     };
     if (point == 1) {
-        std::memset(out, 0, EL * sizeof(u64));
-        addPart(0, len0);
-        addPart(t, lim1);
-        addPart(2 * t, lim2);
+        size_t l0 = na < t ? na : t;
+        size_t l1 = (na > t) ? (na - t < t ? na - t : t) : 0;
+        size_t l2 = (na > 2 * t) ? (na - 2 * t < t ? na - 2 * t : t) : 0;
+        const u64 *p1 = l1 ? a + t : a, *p2 = l2 ? a + 2 * t : a;
+        u64 carry = 0;
+        size_t i = 0;
+        for (; i < l2; i++) {
+            u128 s = (u128)a[i] + p1[i] + p2[i] + carry;
+            out[i] = (u64)s; carry = (u64)(s >> 64);
+        }
+        for (; i < l1; i++) {
+            u128 s = (u128)a[i] + p1[i] + carry;
+            out[i] = (u64)s; carry = (u64)(s >> 64);
+        }
+        for (; i < l0; i++) {
+            u128 s = (u128)a[i] + carry;
+            out[i] = (u64)s; carry = (u64)(s >> 64);
+        }
+        for (; i < EL; i++) { out[i] = carry; carry = 0; }
         return;
     }
     if (point == -1) {
-        std::memset(out, 0, EL * sizeof(u64));
-        addPart(0, len0);
-        addPart(2 * t, lim2);
+        {
+            const u64 *p2 = lim2 ? a + 2 * t : a;
+            size_t both = (lim2 < len0) ? lim2 : len0;
+            u64 carry = 0; size_t i = 0;
+            for (; i < both; i++) {
+                u128 s = (u128)a[i] + p2[i] + carry;
+                out[i] = (u64)s; carry = (u64)(s >> 64);
+            }
+            for (; i < len0; i++) {
+                u128 s = (u128)a[i] + carry;
+                out[i] = (u64)s; carry = (u64)(s >> 64);
+            }
+            for (; i < EL; i++) { out[i] = carry; carry = 0; }
+        }
         const u64 *p1 = (na > t) ? a + t : a;
         int cmp = 0;
         for (size_t i = EL; i-- > 0;) {
@@ -16631,6 +16856,8 @@ inline void toomInterp(u64 **P, bool pm1neg, size_t W, size_t t, size_t rlen, u6
     // c3 = (u2 - u1)/3 (fused subtraction + exact division by 3, low -> high)
     {
         static const u64 INV3 = 0xAAAAAAAAAAAAAAABULL;
+        static const u64 T1[3] = {0x5555555555555556ULL, 0x5555555555555555ULL, 0x5555555555555555ULL};
+        static const u64 T2[3] = {0xAAAAAAAAAAAAAAABULL, 0xAAAAAAAAAAAAAAABULL, 0xAAAAAAAAAAAAAAAAULL};
         u64 borrow = 0, carry = 0;
         for (size_t i = 0; i < W; i++) {
             u64 a = u2[i], b = u1[i];
@@ -16640,8 +16867,7 @@ inline void toomInterp(u64 **P, bool pm1neg, size_t W, size_t t, size_t rlen, u6
             u64 t = d - carry;
             u64 q = t * INV3;
             c3[i] = q;
-            u128 s = (u128)q * 3 + carry;
-            carry = (u64)(s >> 64);
+            carry = (u64)(q >= T1[carry]) + (u64)(q >= T2[carry]);
         }
     }
     gjbin_sub_n(c1, u1, c3, W);
@@ -16777,6 +17003,10 @@ struct SpinPool {
             for (int i = 0; i < total; i++) fn(i, ctx);
             return;
         }
+        struct BusyGuard {
+            std::atomic<bool> &b;
+            ~BusyGuard() { b.store(false, std::memory_order_release); }
+        } busyGuard{busy};
         int ng = slotGen + 1;
         slotGen = ng;
         if (total == 3 && nw >= 2) {
@@ -16802,7 +17032,6 @@ struct SpinPool {
             }
             while (j.finished.load(std::memory_order_acquire) < total + nw) gjCpuPause();
         }
-        busy.store(false, std::memory_order_release);
     }
 };
 inline SpinPool &spinPool() { static SpinPool *p = new SpinPool(); return *p; }
@@ -18088,11 +18317,517 @@ inline bool nttWins(size_t na, size_t nb, bool square) {
 
 } // namespace gjntt
 
+#if GJBIN_HAVE_FFT_AVX2
+namespace gjfft {
+
+// Split 64-bit limbs into b-bit digits. The largest convolution coefficient is
+// roughly (2^b-1)^2 * min(digits_a, digits_b); keep it <= 2^49, which was
+// verified exact against GMP on all-ones limbs (17-bit at N=65536 and 18-bit
+// at N=16384). Pick the smallest N that satisfies that bound, preferring more
+// bits on ties (so 2500/3000/8000 use 17-bit, 2200 uses 18-bit at N=16384, and
+// larger sizes step down to 16-bit so N can double while staying exact).
+static const int kFftBits = 17;
+
+static inline int fftChooseBits(size_t na, size_t nb) {
+    int bestBits = kFftBits;
+    size_t bestN = (size_t)-1;
+    const u64 kMaxCoeff = (u64)1 << 49;
+    for (int b = 18; b >= 15; b--) {
+        size_t da = (na * 64 + (size_t)b - 1) / (size_t)b;
+        size_t db = (nb * 64 + (size_t)b - 1) / (size_t)b;
+        size_t need = da + db - 1;
+        size_t n = 1;
+        while (n < need) n <<= 1;
+        if (n > (size_t)GJBIN_FFT_MAX_N) continue;
+        u64 mx = ((u64)1 << b) - 1;
+        u64 maxCoeff = mx * mx * (u64)(da < db ? da : db);
+        if (maxCoeff > kMaxCoeff) continue;
+        if (n < bestN) { bestN = n; bestBits = b; }
+    }
+    return bestBits;
+}
+
+struct FftPlan {
+    int n = 0, lg = 0;
+    std::vector<int> order;       // natural frequency k -> storage index of DIF output
+    std::vector<double> wr, wi;   // per-stage radix-4 twiddles (3*q entries per stage)
+    std::vector<double> rnr, rni; // exp(-2*pi*i*k/n), k = 0 .. n/2-1
+    std::vector<int> roff;
+    std::vector<int> rlen;
+};
+
+static inline int rev4(int k, int m) {
+    int r = 0;
+    for (int i = 0; i < m; i++) { r = (r << 2) | (k & 3); k >>= 2; }
+    return r;
+}
+
+static FftPlan makePlan(int n) {
+    FftPlan p; p.n = n; p.lg = 0;
+    while ((1 << p.lg) < n) p.lg++;
+    p.order.resize((size_t)n);
+    int m = p.lg / 2;
+    if ((p.lg & 1) == 0) {
+        for (int k = 0; k < n; k++) p.order[(size_t)k] = rev4(k, m);
+    } else {
+        int half = n >> 1;
+        for (int k = 0; k < n; k++) {
+            int b = k & 1, r = k >> 1;
+            p.order[(size_t)k] = b * half + rev4(r, m);
+        }
+    }
+    p.rnr.resize((size_t)n / 2); p.rni.resize((size_t)n / 2);
+    const double kPi = 3.14159265358979323846264338327950288;
+    for (int k = 0; k < n / 2; k++) {
+        double a = -2.0 * kPi * (double)k / (double)n;
+        p.rnr[(size_t)k] = std::cos(a);
+        p.rni[(size_t)k] = std::sin(a);
+    }
+    std::vector<int> lens;
+    if (p.lg & 1) lens.push_back(n);
+    for (int len = n >> (p.lg & 1); len >= 4; len >>= 2) lens.push_back(len);
+    p.rlen = lens;
+    p.roff.resize(lens.size());
+    size_t total = 0;
+    for (size_t si = 0; si < lens.size(); si++) {
+        int len = lens[si];
+        if (len == n && (p.lg & 1)) { p.roff[si] = (int)total; total += (size_t)len / 2; }
+        else { int q = len >> 2; p.roff[si] = (int)total; total += (size_t)3 * (size_t)q; }
+    }
+    p.wr.resize(total); p.wi.resize(total);
+    for (size_t si = 0; si < lens.size(); si++) {
+        int len = lens[si], off = p.roff[si];
+        if (len == n && (p.lg & 1)) {
+            int half = len >> 1;
+            for (int j = 0; j < half; j++) {
+                double a = -2.0 * kPi * (double)j / (double)len;
+                p.wr[(size_t)off + (size_t)j] = std::cos(a);
+                p.wi[(size_t)off + (size_t)j] = std::sin(a);
+            }
+        } else {
+            int q = len >> 2;
+            for (int t = 0; t < 3; t++) {
+                for (int j = 0; j < q; j++) {
+                    double a = -2.0 * kPi * (double)(t + 1) * (double)j / (double)len;
+                    p.wr[(size_t)off + (size_t)t * (size_t)q + (size_t)j] = std::cos(a);
+                    p.wi[(size_t)off + (size_t)t * (size_t)q + (size_t)j] = std::sin(a);
+                }
+            }
+        }
+    }
+    return p;
+}
+
+// Plans are immutable after makePlan(), so cache one copy globally instead
+// of one deque per thread. A lock is held only for the lookup/first build.
+struct FftPlanCache {
+    std::mutex mu;
+    std::vector<std::unique_ptr<FftPlan> > plans;
+};
+static inline const FftPlan &getPlan(int n) {
+    static FftPlanCache cache;
+    std::lock_guard<std::mutex> lk(cache.mu);
+    for (size_t i = 0; i < cache.plans.size(); i++)
+        if (cache.plans[i]->n == n) return *cache.plans[i];
+    cache.plans.push_back(std::unique_ptr<FftPlan>(new FftPlan(makePlan(n))));
+    return *cache.plans.back();
+}
+
+__attribute__((target("avx2")))
+static inline void cmulv(__m256d ar, __m256d ai, __m256d br, __m256d bi,
+                         __m256d &orr, __m256d &oi) {
+    orr = _mm256_sub_pd(_mm256_mul_pd(ar, br), _mm256_mul_pd(ai, bi));
+    oi  = _mm256_add_pd(_mm256_mul_pd(ar, bi), _mm256_mul_pd(ai, br));
+}
+
+__attribute__((target("avx2")))
+static void fft_dif_r4(std::vector<double> &re, std::vector<double> &im, int n, const FftPlan &p) {
+    for (size_t si = 0; si < p.rlen.size(); si++) {
+        int len = p.rlen[si], off = p.roff[si];
+        if (len == n && (p.lg & 1)) {
+            int half = len >> 1;
+            const double *w = p.wr.data() + off, *wi = p.wi.data() + off;
+            for (int i = 0; i < n; i += len) {
+                int j = 0;
+                for (; j + 4 <= half; j += 4) {
+                    __m256d ur = _mm256_loadu_pd(&re[(size_t)i + (size_t)j]);
+                    __m256d ui = _mm256_loadu_pd(&im[(size_t)i + (size_t)j]);
+                    __m256d vr = _mm256_loadu_pd(&re[(size_t)i + (size_t)j + (size_t)half]);
+                    __m256d vi = _mm256_loadu_pd(&im[(size_t)i + (size_t)j + (size_t)half]);
+                    __m256d sr = _mm256_add_pd(ur, vr), si_ = _mm256_add_pd(ui, vi);
+                    __m256d dr = _mm256_sub_pd(ur, vr), di = _mm256_sub_pd(ui, vi);
+                    _mm256_storeu_pd(&re[(size_t)i + (size_t)j], sr);
+                    _mm256_storeu_pd(&im[(size_t)i + (size_t)j], si_);
+                    __m256d orr, oi;
+                    cmulv(dr, di, _mm256_loadu_pd(w + j), _mm256_loadu_pd(wi + j), orr, oi);
+                    _mm256_storeu_pd(&re[(size_t)i + (size_t)j + (size_t)half], orr);
+                    _mm256_storeu_pd(&im[(size_t)i + (size_t)j + (size_t)half], oi);
+                }
+                for (; j < half; j++) {
+                    double ur = re[(size_t)i + (size_t)j], ui = im[(size_t)i + (size_t)j];
+                    double vr = re[(size_t)i + (size_t)j + (size_t)half], vi = im[(size_t)i + (size_t)j + (size_t)half];
+                    double sr = ur + vr, si_ = ui + vi, dr = ur - vr, di = ui - vi;
+                    double wr = w[j], wim = wi[j];
+                    re[(size_t)i + (size_t)j] = sr; im[(size_t)i + (size_t)j] = si_;
+                    re[(size_t)i + (size_t)j + (size_t)half] = dr * wr - di * wim;
+                    im[(size_t)i + (size_t)j + (size_t)half] = dr * wim + di * wr;
+                }
+            }
+            continue;
+        }
+        int q = len >> 2;
+        const double *w1 = p.wr.data() + off, *wi1 = p.wi.data() + off;
+        const double *w2 = w1 + q, *wi2 = wi1 + q, *w3 = w2 + q, *wi3 = wi2 + q;
+        for (int i = 0; i < n; i += len) {
+            int j = 0;
+            for (; j + 4 <= q; j += 4) {
+                size_t b0 = (size_t)i + (size_t)j;
+                __m256d x0r = _mm256_loadu_pd(&re[b0]), x0i = _mm256_loadu_pd(&im[b0]);
+                __m256d x1r = _mm256_loadu_pd(&re[b0 + (size_t)q]), x1i = _mm256_loadu_pd(&im[b0 + (size_t)q]);
+                __m256d x2r = _mm256_loadu_pd(&re[b0 + (size_t)2 * (size_t)q]), x2i = _mm256_loadu_pd(&im[b0 + (size_t)2 * (size_t)q]);
+                __m256d x3r = _mm256_loadu_pd(&re[b0 + (size_t)3 * (size_t)q]), x3i = _mm256_loadu_pd(&im[b0 + (size_t)3 * (size_t)q]);
+                __m256d t0r = _mm256_add_pd(x0r, x2r), t0i = _mm256_add_pd(x0i, x2i);
+                __m256d t1r = _mm256_sub_pd(x0r, x2r), t1i = _mm256_sub_pd(x0i, x2i);
+                __m256d t2r = _mm256_add_pd(x1r, x3r), t2i = _mm256_add_pd(x1i, x3i);
+                __m256d t3r = _mm256_sub_pd(x1r, x3r), t3i = _mm256_sub_pd(x1i, x3i);
+                __m256d o0r = _mm256_add_pd(t0r, t2r), o0i = _mm256_add_pd(t0i, t2i);
+                __m256d o2r = _mm256_sub_pd(t0r, t2r), o2i = _mm256_sub_pd(t0i, t2i);
+                __m256d o1r = _mm256_add_pd(t1r, t3i), o1i = _mm256_sub_pd(t1i, t3r);
+                __m256d o3r = _mm256_sub_pd(t1r, t3i), o3i = _mm256_add_pd(t1i, t3r);
+                _mm256_storeu_pd(&re[b0], o0r); _mm256_storeu_pd(&im[b0], o0i);
+                __m256d a, b, c, d;
+                cmulv(o1r, o1i, _mm256_loadu_pd(w1 + j), _mm256_loadu_pd(wi1 + j), a, b);
+                _mm256_storeu_pd(&re[b0 + (size_t)q], a); _mm256_storeu_pd(&im[b0 + (size_t)q], b);
+                cmulv(o2r, o2i, _mm256_loadu_pd(w2 + j), _mm256_loadu_pd(wi2 + j), c, d);
+                _mm256_storeu_pd(&re[b0 + (size_t)2 * (size_t)q], c); _mm256_storeu_pd(&im[b0 + (size_t)2 * (size_t)q], d);
+                cmulv(o3r, o3i, _mm256_loadu_pd(w3 + j), _mm256_loadu_pd(wi3 + j), a, b);
+                _mm256_storeu_pd(&re[b0 + (size_t)3 * (size_t)q], a); _mm256_storeu_pd(&im[b0 + (size_t)3 * (size_t)q], b);
+            }
+            for (; j < q; j++) {
+                size_t b0 = (size_t)i + (size_t)j;
+                double x0r = re[b0], x0i = im[b0];
+                double x1r = re[b0 + (size_t)q], x1i = im[b0 + (size_t)q];
+                double x2r = re[b0 + (size_t)2 * (size_t)q], x2i = im[b0 + (size_t)2 * (size_t)q];
+                double x3r = re[b0 + (size_t)3 * (size_t)q], x3i = im[b0 + (size_t)3 * (size_t)q];
+                double t0r = x0r + x2r, t0i = x0i + x2i, t1r = x0r - x2r, t1i = x0i - x2i;
+                double t2r = x1r + x3r, t2i = x1i + x3i, t3r = x1r - x3r, t3i = x1i - x3i;
+                double o0r = t0r + t2r, o0i = t0i + t2i, o2r = t0r - t2r, o2i = t0i - t2i;
+                double o1r = t1r + t3i, o1i = t1i - t3r, o3r = t1r - t3i, o3i = t1i + t3r;
+                re[b0] = o0r; im[b0] = o0i;
+                double wr = w1[j], wim = wi1[j];
+                re[b0 + (size_t)q] = o1r * wr - o1i * wim; im[b0 + (size_t)q] = o1r * wim + o1i * wr;
+                wr = w2[j]; wim = wi2[j];
+                re[b0 + (size_t)2 * (size_t)q] = o2r * wr - o2i * wim; im[b0 + (size_t)2 * (size_t)q] = o2r * wim + o2i * wr;
+                wr = w3[j]; wim = wi3[j];
+                re[b0 + (size_t)3 * (size_t)q] = o3r * wr - o3i * wim; im[b0 + (size_t)3 * (size_t)q] = o3r * wim + o3i * wr;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2")))
+static void fft_dit_r4_inv(std::vector<double> &re, std::vector<double> &im, int n, const FftPlan &p) {
+    for (size_t si = p.rlen.size(); si-- > 0;) {
+        int len = p.rlen[si], off = p.roff[si];
+        if (len == n && (p.lg & 1)) {
+            int half = len >> 1;
+            const double *w = p.wr.data() + off, *wi = p.wi.data() + off;
+            for (int i = 0; i < n; i += len) {
+                int j = 0;
+                for (; j + 4 <= half; j += 4) {
+                    size_t b0 = (size_t)i + (size_t)j;
+                    __m256d ur = _mm256_loadu_pd(&re[b0]), ui = _mm256_loadu_pd(&im[b0]);
+                    __m256d vr = _mm256_loadu_pd(&re[b0 + (size_t)half]), vi = _mm256_loadu_pd(&im[b0 + (size_t)half]);
+                    __m256d wr = _mm256_loadu_pd(w + j), wim = _mm256_loadu_pd(wi + j);
+                    __m256d tr = _mm256_add_pd(_mm256_mul_pd(vr, wr), _mm256_mul_pd(vi, wim));
+                    __m256d ti = _mm256_sub_pd(_mm256_mul_pd(vi, wr), _mm256_mul_pd(vr, wim));
+                    _mm256_storeu_pd(&re[b0], _mm256_add_pd(ur, tr)); _mm256_storeu_pd(&im[b0], _mm256_add_pd(ui, ti));
+                    _mm256_storeu_pd(&re[b0 + (size_t)half], _mm256_sub_pd(ur, tr)); _mm256_storeu_pd(&im[b0 + (size_t)half], _mm256_sub_pd(ui, ti));
+                }
+                for (; j < half; j++) {
+                    size_t b0 = (size_t)i + (size_t)j;
+                    double ur = re[b0], ui = im[b0], vr = re[b0 + (size_t)half], vi = im[b0 + (size_t)half];
+                    double wr = w[j], wim = wi[j], tr = vr * wr + vi * wim, ti = vi * wr - vr * wim;
+                    re[b0] = ur + tr; im[b0] = ui + ti;
+                    re[b0 + (size_t)half] = ur - tr; im[b0 + (size_t)half] = ui - ti;
+                }
+            }
+            continue;
+        }
+        int q = len >> 2;
+        const double *w1 = p.wr.data() + off, *wi1 = p.wi.data() + off;
+        const double *w2 = w1 + q, *wi2 = wi1 + q, *w3 = w2 + q, *wi3 = wi2 + q;
+        for (int i = 0; i < n; i += len) {
+            int j = 0;
+            for (; j + 4 <= q; j += 4) {
+                size_t b0 = (size_t)i + (size_t)j;
+                __m256d y0r = _mm256_loadu_pd(&re[b0]), y0i = _mm256_loadu_pd(&im[b0]);
+                __m256d y1r = _mm256_loadu_pd(&re[b0 + (size_t)q]), y1i = _mm256_loadu_pd(&im[b0 + (size_t)q]);
+                __m256d y2r = _mm256_loadu_pd(&re[b0 + (size_t)2 * (size_t)q]), y2i = _mm256_loadu_pd(&im[b0 + (size_t)2 * (size_t)q]);
+                __m256d y3r = _mm256_loadu_pd(&re[b0 + (size_t)3 * (size_t)q]), y3i = _mm256_loadu_pd(&im[b0 + (size_t)3 * (size_t)q]);
+                __m256d wr = _mm256_loadu_pd(w1 + j), wim = _mm256_loadu_pd(wi1 + j);
+                __m256d z1r = _mm256_add_pd(_mm256_mul_pd(y1r, wr), _mm256_mul_pd(y1i, wim));
+                __m256d z1i = _mm256_sub_pd(_mm256_mul_pd(y1i, wr), _mm256_mul_pd(y1r, wim));
+                wr = _mm256_loadu_pd(w2 + j); wim = _mm256_loadu_pd(wi2 + j);
+                __m256d z2r = _mm256_add_pd(_mm256_mul_pd(y2r, wr), _mm256_mul_pd(y2i, wim));
+                __m256d z2i = _mm256_sub_pd(_mm256_mul_pd(y2i, wr), _mm256_mul_pd(y2r, wim));
+                wr = _mm256_loadu_pd(w3 + j); wim = _mm256_loadu_pd(wi3 + j);
+                __m256d z3r = _mm256_add_pd(_mm256_mul_pd(y3r, wr), _mm256_mul_pd(y3i, wim));
+                __m256d z3i = _mm256_sub_pd(_mm256_mul_pd(y3i, wr), _mm256_mul_pd(y3r, wim));
+                __m256d ar = _mm256_add_pd(y0r, z2r), ai = _mm256_add_pd(y0i, z2i);
+                __m256d br = _mm256_sub_pd(y0r, z2r), bi = _mm256_sub_pd(y0i, z2i);
+                __m256d cr = _mm256_add_pd(z1r, z3r), ci = _mm256_add_pd(z1i, z3i);
+                __m256d dr = _mm256_sub_pd(z1r, z3r), di = _mm256_sub_pd(z1i, z3i);
+                _mm256_storeu_pd(&re[b0], _mm256_add_pd(ar, cr)); _mm256_storeu_pd(&im[b0], _mm256_add_pd(ai, ci));
+                _mm256_storeu_pd(&re[b0 + (size_t)q], _mm256_sub_pd(br, di)); _mm256_storeu_pd(&im[b0 + (size_t)q], _mm256_add_pd(bi, dr));
+                _mm256_storeu_pd(&re[b0 + (size_t)2 * (size_t)q], _mm256_sub_pd(ar, cr)); _mm256_storeu_pd(&im[b0 + (size_t)2 * (size_t)q], _mm256_sub_pd(ai, ci));
+                _mm256_storeu_pd(&re[b0 + (size_t)3 * (size_t)q], _mm256_add_pd(br, di)); _mm256_storeu_pd(&im[b0 + (size_t)3 * (size_t)q], _mm256_sub_pd(bi, dr));
+            }
+            for (; j < q; j++) {
+                size_t b0 = (size_t)i + (size_t)j;
+                double y0r = re[b0], y0i = im[b0], y1r = re[b0 + (size_t)q], y1i = im[b0 + (size_t)q];
+                double y2r = re[b0 + (size_t)2 * (size_t)q], y2i = im[b0 + (size_t)2 * (size_t)q];
+                double y3r = re[b0 + (size_t)3 * (size_t)q], y3i = im[b0 + (size_t)3 * (size_t)q];
+                double wr = w1[j], wim = wi1[j];
+                double z1r = y1r * wr + y1i * wim, z1i = y1i * wr - y1r * wim;
+                wr = w2[j]; wim = wi2[j];
+                double z2r = y2r * wr + y2i * wim, z2i = y2i * wr - y2r * wim;
+                wr = w3[j]; wim = wi3[j];
+                double z3r = y3r * wr + y3i * wim, z3i = y3i * wr - y3r * wim;
+                double ar = y0r + z2r, ai = y0i + z2i, br = y0r - z2r, bi = y0i - z2i;
+                double cr = z1r + z3r, ci = z1i + z3i, dr = z1r - z3r, di = z1i - z3i;
+                re[b0] = ar + cr; im[b0] = ai + ci;
+                re[b0 + (size_t)q] = br - di; im[b0 + (size_t)q] = bi + dr;
+                re[b0 + (size_t)2 * (size_t)q] = ar - cr; im[b0 + (size_t)2 * (size_t)q] = ai - ci;
+                re[b0 + (size_t)3 * (size_t)q] = br + di; im[b0 + (size_t)3 * (size_t)q] = bi - dr;
+            }
+        }
+    }
+}
+
+struct FftWork {
+    int N = 0, M = 0;
+    std::vector<double> ca, cb, re, im, cr, ci, zr, zi;
+    std::vector<long long> coeff;
+    std::vector<u64> limbs;
+};
+
+// Workspace pool: at most a bounded number of idle workspaces are kept for
+// reuse, shared across threads. Previously every thread that ever called FFT
+// retained its own ~48*N bytes (1.6 MB at N=32768, ~13 MB at N=262144).
+struct FftWorkPool {
+    std::mutex mu;
+    std::vector<FftWork *> idle;
+    size_t idleBytes = 0;
+    ~FftWorkPool() { for (size_t i = 0; i < idle.size(); i++) delete idle[i]; }
+};
+static inline FftWorkPool &fftWorkPool() { static FftWorkPool *p = new FftWorkPool(); return *p; }
+static inline size_t fftWorkBytes(const FftWork &w) {
+    return (w.ca.capacity() + w.cb.capacity() + w.re.capacity() + w.im.capacity() +
+            w.cr.capacity() + w.ci.capacity() + w.zr.capacity() + w.zi.capacity()) * sizeof(double) +
+           w.coeff.capacity() * sizeof(long long) + w.limbs.capacity() * sizeof(u64);
+}
+static inline FftWork *fftWorkAcquire() {
+    FftWorkPool &p = fftWorkPool();
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (!p.idle.empty()) {
+        FftWork *w = p.idle.back();
+        p.idle.pop_back();
+        p.idleBytes -= fftWorkBytes(*w);
+        return w;
+    }
+    return new FftWork();
+}
+static inline void fftWorkRelease(FftWork *w) {
+    FftWorkPool &p = fftWorkPool();
+    size_t b = fftWorkBytes(*w);
+    const size_t kIdleCap = (size_t)32 << 20;
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (!p.idle.empty() && p.idleBytes + b > kIdleCap) { delete w; return; }
+    p.idle.push_back(w);
+    p.idleBytes += b;
+    while (p.idle.size() > 1 && p.idleBytes > kIdleCap) {
+        FftWork *v = p.idle.back();
+        p.idle.pop_back();
+        p.idleBytes -= fftWorkBytes(*v);
+        delete v;
+    }
+}
+struct FftWorkHold {
+    FftWork *w;
+    FftWorkHold() : w(fftWorkAcquire()) {}
+    ~FftWorkHold() { fftWorkRelease(w); }
+};
+
+static void limbsToChunks(const u64 *d, size_t n, std::vector<double> &out, int bits) {
+    out.clear();
+    const u64 mask = ((u64)1 << bits) - 1;
+    __uint128_t buf = 0;
+    int nb = 0;
+    for (size_t i = 0; i < n; i++) {
+        buf |= (__uint128_t)d[i] << nb;
+        nb += 64;
+        while (nb >= bits) {
+            out.push_back((double)(u64)(buf & mask));
+            buf >>= bits;
+            nb -= bits;
+        }
+    }
+    if (nb > 0) out.push_back((double)(u64)(buf & mask));
+}
+
+static void chunksToLimbs(const long long *c, size_t cnt, std::vector<u64> &out, int bits) {
+    out.clear();
+    __uint128_t acc = 0;
+    int nb = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        acc += (__uint128_t)(u64)c[i] << nb;
+        nb += bits;
+        while (nb >= 64) {
+            out.push_back((u64)acc);
+            acc >>= 64;
+            nb -= 64;
+        }
+    }
+    while (acc) { out.push_back((u64)acc); acc >>= 64; }
+    while (out.size() > 1 && out.back() == 0) out.pop_back();
+}
+
+__attribute__((target("avx2")))
+static void roundInterleaved(const double *er, const double *oi, double scale,
+                             long long *dst, size_t pairs) {
+    const __m256d scalev = _mm256_set1_pd(scale);
+    const __m256d magic = _mm256_set1_pd(6755399441055744.0);
+    const __m256i off = _mm256_set1_epi64x(0x4338000000000000LL);
+    size_t i = 0;
+    for (; i + 4 <= pairs; i += 4) {
+        __m256d ve = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(er + i), scalev), magic);
+        __m256d vo = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(oi + i), scalev), magic);
+        __m256i e = _mm256_sub_epi64(_mm256_castpd_si256(ve), off);
+        __m256i o = _mm256_sub_epi64(_mm256_castpd_si256(vo), off);
+        __m256i lo = _mm256_unpacklo_epi64(e, o), hi = _mm256_unpackhi_epi64(e, o);
+        _mm256_storeu_si256((__m256i *)(dst + 2 * i), _mm256_permute2x128_si256(lo, hi, 0x20));
+        _mm256_storeu_si256((__m256i *)(dst + 2 * i + 4), _mm256_permute2x128_si256(lo, hi, 0x31));
+    }
+    for (; i < pairs; i++) {
+        dst[2 * i] = std::llround(er[i] * scale);
+        dst[2 * i + 1] = std::llround(oi[i] * scale);
+    }
+}
+
+// Single-thread calibrated cost model (i5-12600KF, pinned CPU, GJBIN_DISABLE_PAR=1):
+// FFT ~160us at N=16384, ~320us at N=32768, ~760us at N=65536,
+// ~2300us at N=131072, ~5600us at N=262144.
+// Toom fallback model fitted to measured single-thread timings (1.35x for
+// unequal operands).  At 2200x2200 the 18-bit plan uses N=16384 instead of
+// 32768, making FFT faster than Toom there.
+static inline bool fftWins(size_t na, size_t nb, bool square) {
+    size_t lo = na < nb ? na : nb, hi = na < nb ? nb : na;
+    if (lo < GJBIN_FFT_THRESH) return false;
+    if (hi > 2 * lo) return false;
+    int bits = fftChooseBits(na, nb);
+    size_t da = (na * 64 + (size_t)bits - 1) / (size_t)bits;
+    size_t db = (nb * 64 + (size_t)bits - 1) / (size_t)bits;
+    size_t need = da + db - 1;
+    size_t n = 1;
+    while (n < need) n <<= 1;
+    if (n < 8192 || n > (size_t)GJBIN_FFT_MAX_N) return false;
+    double fftUs;
+    if (n <= 8192) fftUs = 100.0;
+    else if (n <= 16384) fftUs = 160.0;
+    else if (n <= 32768) fftUs = 320.0;
+    else if (n <= 65536) fftUs = 760.0;
+    else if (n <= 131072) fftUs = 2300.0;
+    else fftUs = 5600.0;
+    double kcUs = 1.35e-3 * (double)hi * std::pow((double)lo, 0.585) * (square ? 1.0 : 1.35);
+    return kcUs > fftUs;
+}
+
+// Raw FFT multiplication: out[0..outCap) receives na+nb limbs (zero padded).
+// Returns false if the requested size is outside the verified plan range.
+static bool fftMulRaw(const u64 *a, size_t na, const u64 *b, size_t nb,
+                      u64 *out, size_t outCap) {
+    if (!a || !b || !out || na == 0 || nb == 0) return false;
+    int bits = fftChooseBits(na, nb);
+    size_t da = (na * 64 + (size_t)bits - 1) / (size_t)bits;
+    size_t db = (nb * 64 + (size_t)bits - 1) / (size_t)bits;
+    size_t need = da + db - 1;
+    size_t N = 1;
+    while (N < need) N <<= 1;
+    if (N < 4 || N > (size_t)GJBIN_FFT_MAX_N) return false;
+    if (outCap < na + nb) return false;
+    int n = (int)N, M = (int)(N / 2);
+    FftWorkHold hold;
+    FftWork &w = *hold.w;
+    if (w.N != n) {
+        w.N = n; w.M = M;
+        w.re.resize(N); w.im.resize(N);
+        w.cr.resize(N); w.ci.resize(N);
+        w.zr.resize((size_t)M); w.zi.resize((size_t)M);
+    }
+    if (w.coeff.size() < N) w.coeff.resize(N);
+    if (w.ca.capacity() < da + 4) w.ca.reserve(da + 4);
+    if (w.cb.capacity() < db + 4) w.cb.reserve(db + 4);
+    limbsToChunks(a, na, w.ca, bits);
+    limbsToChunks(b, nb, w.cb, bits);
+    const FftPlan &p = getPlan(n);
+    std::fill(w.re.begin(), w.re.end(), 0.0);
+    std::fill(w.im.begin(), w.im.end(), 0.0);
+    for (size_t i = 0; i < w.ca.size(); i++) w.re[i] = w.ca[i];
+    for (size_t i = 0; i < w.cb.size(); i++) w.im[i] = w.cb[i];
+    fft_dif_r4(w.re, w.im, n, p);
+    {
+        int j = p.order[0];
+        w.cr[0] = w.re[(size_t)j] * w.im[(size_t)j]; w.ci[0] = 0.0;
+        j = p.order[(size_t)M];
+        w.cr[(size_t)M] = w.re[(size_t)j] * w.im[(size_t)j]; w.ci[(size_t)M] = 0.0;
+    }
+    for (size_t k = 1; k < (size_t)M; k++) {
+        int j = p.order[k], jp = p.order[N - k];
+        double z1r = w.re[(size_t)j], z1i = w.im[(size_t)j];
+        double z2r = w.re[(size_t)jp], z2i = -w.im[(size_t)jp];
+        double ar = (z1r + z2r) * 0.5, ai = (z1i + z2i) * 0.5;
+        double dr = z1r - z2r, di = z1i - z2i;
+        double br = di * 0.5, bi = -dr * 0.5;
+        double cr = ar * br - ai * bi, ci = ar * bi + ai * br;
+        w.cr[k] = cr; w.ci[k] = ci;
+        w.cr[N - k] = cr; w.ci[N - k] = -ci;
+    }
+    const FftPlan &pm = getPlan(M);
+    for (int k = 0; k < M; k++) {
+        double x1r = w.cr[(size_t)k], x1i = w.ci[(size_t)k];
+        double x2r = w.cr[(size_t)k + (size_t)M], x2i = w.ci[(size_t)k + (size_t)M];
+        double er = (x1r + x2r) * 0.5, ei = (x1i + x2i) * 0.5;
+        double dr = (x1r - x2r) * 0.5, di = (x1i - x2i) * 0.5;
+        double wr = p.rnr[(size_t)k], wi = -p.rni[(size_t)k];
+        double orr = dr * wr - di * wi, oi = dr * wi + di * wr;
+        int dst = pm.order[(size_t)k];
+        w.zr[(size_t)dst] = er - oi;
+        w.zi[(size_t)dst] = ei + orr;
+    }
+    fft_dit_r4_inv(w.zr, w.zi, M, pm);
+    double invM = 1.0 / (double)M;
+    roundInterleaved(w.zr.data(), w.zi.data(), invM, w.coeff.data(), (size_t)M);
+    chunksToLimbs(w.coeff.data(), need, w.limbs, bits);
+    size_t got = w.limbs.size();
+    if (got > outCap) return false;
+    std::memcpy(out, w.limbs.data(), got * sizeof(u64));
+    if (got < outCap) std::memset(out + got, 0, (outCap - got) * sizeof(u64));
+    return true;
+}
+
+} // namespace gjfft
+#endif
+
 #if GJBIN_ENABLE_CUDA
 namespace gpu_detail {
 
-struct CudaState { int probed, usable, fails; CudaState() : probed(0), usable(0), fails(0) {} };
+struct CudaState { int probed, usable, fails, seenOn; CudaState() : probed(0), usable(0), fails(0), seenOn(0) {} };
 inline CudaState &state() { static thread_local CudaState s; return s; }
+inline void resetState() {
+    CudaState &s = state();
+    s.probed = 0; s.usable = 0; s.fails = 0; s.seenOn = 0;
+}
 
 inline bool deviceOk() {
     CudaState &s = state();
@@ -18105,7 +18840,15 @@ inline bool deviceOk() {
 
 // �Զ��������أ�����"����ʱ�� Enable"���豸����
 inline bool usable() {
-    if (!gjbin_cuda_enabled()) return false;
+    CudaState &s = state();
+    if (!gjbin_cuda_enabled()) {
+        s.seenOn = 0; s.probed = 0; s.usable = 0; s.fails = 0;
+        return false;
+    }
+    if (!s.seenOn) {
+        // First use, or re-enabled after a previous failure / disable.
+        s.seenOn = 1; s.probed = 0; s.usable = 0; s.fails = 0;
+    }
     return deviceOk();
 }
 
@@ -18161,6 +18904,16 @@ inline BigInt mulAbs(const BigInt &a, const BigInt &b) {
     }
 #endif
     BigInt r;
+#if GJBIN_HAVE_FFT_AVX2
+    if (gjcpu::hasAvx2() && gjfft::fftWins(na, nb, same)) {
+        r.d.resize(na + nb);
+        if (gjfft::fftMulRaw(a.d.data(), na, b.d.data(), nb, r.d.data(), na + nb)) {
+            r.norm();
+            return r;
+        }
+        r.d.clear();
+    }
+#endif
     if (same && lo < GJBIN_KARA_THRESH) {
         r.d.resize(na + nb);
         sqrRaw(a.d.data(), na, r.d.data());
@@ -18358,6 +19111,17 @@ inline void mulTo(BigInt &out, const BigInt &a, const BigInt &b) {
         return;
     }
     bool same = (&a == &b);
+#if GJBIN_HAVE_FFT_AVX2
+    if (gjcpu::hasAvx2() && gjfft::fftWins(na, nb, same)) {
+        out.d.resize(na + nb);
+        if (gjfft::fftMulRaw(a.d.data(), na, b.d.data(), nb, out.d.data(), na + nb)) {
+            out.norm();
+            out.neg = (a.neg != b.neg) && !out.isZero();
+            return;
+        }
+        out.d.clear();
+    }
+#endif
     if (same && lo < GJBIN_KARA_THRESH) {
         out.d.resize(na + nb);
         sqrRaw(a.d.data(), na, out.d.data());
@@ -19051,6 +19815,11 @@ inline GjVec vMulG(const GjVec &a, const GjVec &b) {
     size_t na = a.size(), nb = b.size();
     GjVec r(na + nb, 0);
     size_t lo = na < nb ? na : nb;
+#if GJBIN_HAVE_FFT_AVX2
+    if (gjcpu::hasAvx2() && gjfft::fftWins(na, nb, false)) {
+        if (gjfft::fftMulRaw(a.data(), na, b.data(), nb, r.data(), na + nb)) { trimG(r); return r; }
+    }
+#endif
     if (lo < GJBIN_KARA_THRESH) mulRaw(a.data(), na, b.data(), nb, r.data());
     else if (lo >= GJBIN_NTT_THRESH && gjntt::nttWins(na, nb, false))
         gjntt::nttMulRaw(a.data(), na, b.data(), nb, r.data(), false);
@@ -21690,15 +22459,53 @@ inline BigInt binMulGcd(const BigInt &a, const BigInt &b) {
     size_t na = a.d.size(), nb = b.d.size();
     if (na == 0 || nb == 0) return BigInt();
     if (na < nb) return binMulGcd(b, a);
-    // Long x short with ratio in (1.5, 2] : two balanced products are cheaper than unequal Toom-3 here.
-    if (nb >= 192 && na > nb + (nb >> 1) && na <= nb + nb) {
+#if GJBIN_HAVE_FFT_AVX2
+    // GCD matrix products are often large balanced or moderately unbalanced
+    // products in the 1000..1500 limb band where the general mul() cost model
+    // (calibrated for unrelated workloads) declines AVX2 FFT.  Use a dedicated
+    // estimate against the chunked Karatsuba path used below.
+    if (gjcpu::hasAvx2() && nb >= 900) {
+        int bits = gjfft::fftChooseBits(na, nb);
+        if (bits > 0) {
+            size_t da = (na * 64 + (size_t)bits - 1) / (size_t)bits;
+            size_t db = (nb * 64 + (size_t)bits - 1) / (size_t)bits;
+            size_t need = da + db - 1, N = 1;
+            while (N < need) N <<= 1;
+            if (N >= 4 && N <= (size_t)GJBIN_FFT_MAX_N) {
+                double fftUs = N <= 8192 ? 82.0 : N <= 16384 ? 160.0 : N <= 32768 ? 330.0
+                             : N <= 65536 ? 760.0 : 2300.0;
+                double est = 0;
+                if (na > nb + (nb >> 1) && nb >= 192) {
+                    for (size_t off = 0; off < na; off += nb) {
+                        size_t cn = na - off < nb ? na - off : nb;
+                        est += 2.8e-3 * (double)nb * std::sqrt((double)cn);
+                    }
+                } else {
+                    est = 2.8e-3 * (double)na * std::sqrt((double)nb);
+                }
+                if (est * 0.94 > fftUs) {
+                    BigInt res;
+                    res.d.resize(na + nb);
+                    if (gjfft::fftMulRaw(a.d.data(), na, b.d.data(), nb, res.d.data(), na + nb)) {
+                        res.norm();
+                        res.neg = (a.neg != b.neg) && !res.isZero();
+                        return res;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    // Long x short with ratio > 1.5 : chunked balanced products avoid unbalanced Toom-3.
+    if (nb >= 192 && na > nb + (nb >> 1)) {
         BigInt res;
         res.d.assign(na + nb, 0);
+        BigInt chunk, p;
+        chunk.d.reserve(nb);
         for (size_t off = 0; off < na; off += nb) {
             size_t cn = na - off < nb ? na - off : nb;
-            BigInt chunk;
             chunk.d.assign(a.d.begin() + off, a.d.begin() + off + cn);
-            BigInt p = mulAbs(b, chunk);
+            mulTo(p, b, chunk);
             size_t pn = p.d.size();
             u64 carry = 0;
             for (size_t i = 0; i < pn; i++) {
@@ -21726,13 +22533,63 @@ inline BigInt binMulOpt(const BigInt &a, const BigInt &b) {
     if (b.d.size() == 1) { BigInt r = mulSmall(a, b.d[0]); r.neg = (a.neg != b.neg) && !r.isZero(); return r; }
     return binMulGcd(a, b);
 }
-inline BigInt binHApplyR0(const BinHMat &M, const BigInt &x, const BigInt &y) {
-    if (binHIsId(M)) return x;
-    return add(binMulOpt(M.a, x), binMulOpt(M.b, y));
+inline BigInt binLowAbs(const BigInt &x, size_t keep) {
+    if (keep == 0 || x.d.size() <= keep) { BigInt r = x; r.neg = false; return r; }
+    BigInt r;
+    r.d.assign(x.d.begin(), x.d.begin() + keep);
+    r.neg = false;
+    return r;
 }
-inline BigInt binHApplyR1(const BinHMat &M, const BigInt &x, const BigInt &y) {
+// low `keep` limbs of the signed sum c1*v1 + c2*v2, as a non-negative value
+// modulo B^keep.  Callers guarantee the exact positive result fits in `keep` limbs.
+inline BigInt binHApplyRow(const BigInt &c1, const BigInt &v1, const BigInt &c2, const BigInt &v2, size_t keep) {
+    BigInt p1, p2;
+    if (!c1.isZero() && !v1.isZero()) {
+        BigInt a = keep ? binLowAbs(c1, keep) : BigInt(), x = keep ? binLowAbs(v1, keep) : v1;
+        p1 = keep ? binMulOpt(a, x) : binMulOpt(c1, v1);
+        p1.neg = (c1.neg != v1.neg) && !p1.d.empty();
+        if (keep && p1.d.size() > keep) { p1.d.resize(keep); while (!p1.d.empty() && p1.d.back() == 0) p1.d.pop_back(); if (p1.d.empty()) p1.neg = false; }
+    }
+    if (!c2.isZero() && !v2.isZero()) {
+        BigInt b = keep ? binLowAbs(c2, keep) : BigInt(), y = keep ? binLowAbs(v2, keep) : v2;
+        p2 = keep ? binMulOpt(b, y) : binMulOpt(c2, v2);
+        p2.neg = (c2.neg != v2.neg) && !p2.d.empty();
+        if (keep && p2.d.size() > keep) { p2.d.resize(keep); while (!p2.d.empty() && p2.d.back() == 0) p2.d.pop_back(); if (p2.d.empty()) p2.neg = false; }
+    }
+    BigInt s = add(p1, p2);
+    if (!keep) return s;
+    if (!s.neg) {
+        if (s.d.size() > keep) s.d.resize(keep);
+        while (!s.d.empty() && s.d.back() == 0) s.d.pop_back();
+        s.neg = false;
+        return s;
+    }
+    // Negative truncated sum: take its two's-complement modulo B^keep.
+    BigInt out;
+    out.d.assign(keep, 0);
+    u64 carry = 1;
+    size_t n = s.d.size() < keep ? s.d.size() : keep;
+    for (size_t i = 0; i < keep; i++) {
+        u64 v = i < n ? s.d[i] : 0;
+        u128 z = (u128)(u64)(~v) + carry;
+        out.d[i] = (u64)z;
+        carry = (u64)(z >> 64);
+    }
+    size_t len = keep;
+    while (len && out.d[len - 1] == 0) len--;
+    out.d.resize(len);
+    out.neg = false;
+    return out;
+}
+inline BigInt binHApplyR0(const BinHMat &M, const BigInt &x, const BigInt &y, size_t keep = 0) {
+    if (binHIsId(M)) return x;
+    if (M.a.isZero() && M.b.isZero()) return BigInt();
+    return binHApplyRow(M.a, x, M.b, y, keep);
+}
+inline BigInt binHApplyR1(const BinHMat &M, const BigInt &x, const BigInt &y, size_t keep = 0) {
     if (binHIsId(M)) return y;
-    return add(binMulOpt(M.c, x), binMulOpt(M.d, y));
+    if (M.c.isZero() && M.d.isZero()) return BigInt();
+    return binHApplyRow(M.c, x, M.d, y, keep);
 }
 inline BinHMat binHStep(const BinHMat &M, const BigInt &q) {
     BinHMat R;
@@ -21771,6 +22628,34 @@ inline void binMulScalarInto(BigInt &out, const BigInt &x, u64 c) {
     u64 cy = gjbin_mul_1(out.d.data(), x.d.data(), n, c);
     if (cy) out.d[n] = cy; else out.d.resize(n);
     out.neg = x.neg && !out.d.empty();
+}
+// out = ±(cx*|x| + cy*|y|) : fused same-sign two-term scalar combination.
+inline void binLin2MagSum(BigInt &out, const BigInt &x, u64 cx, const BigInt &y, u64 cy, bool negative) {
+    bool hx = (cx != 0 && !x.d.empty()), hy = (cy != 0 && !y.d.empty());
+    if (!hx && !hy) { out.d.clear(); out.neg = false; return; }
+    if (hx && !hy) { binMulScalarInto(out, x, cx); out.neg = negative && !out.d.empty(); return; }
+    if (!hx && hy) { binMulScalarInto(out, y, cy); out.neg = negative && !out.d.empty(); return; }
+    size_t np = x.d.size(), nq = y.d.size();
+    size_t need = (np > nq ? np : nq) + 3;
+    if (out.d.size() < need) out.d.resize(need);
+    u64 *od = out.d.data();
+    u64 c0 = gjbin_mul_1(od, x.d.data(), np, cx);
+    od[np] = c0;
+    size_t L = np + 1;
+    for (size_t i = L; i < nq + 1; i++) od[i] = 0;
+    if (L < nq + 1) L = nq + 1;
+    u64 c = gjbin_addmul1u(od, y.d.data(), nq, cy);
+    size_t k = nq;
+    while (c) {
+        u128 z = (u128)od[k] + c;
+        od[k] = (u64)z;
+        c = (u64)(z >> 64);
+        k++;
+        if (k > L) { od[L] = 0; L = k; }
+    }
+    while (L && od[L - 1] == 0) L--;
+    out.d.resize(L);
+    out.neg = negative && L != 0;
 }
 inline void binSubMagFrom(BigInt &out, const BigInt &a, const BigInt &b) {
     size_t na = a.d.size(), nb = b.d.size();
@@ -21856,10 +22741,30 @@ inline BinHMat binHalfGcdBase(const BigInt &a, const BigInt &b, int target) {
                 if (binSubMulPos(x, a00, y, a01, nx) && binSubMulPos(y, a11, x, a10, ny)) {
                     bool zeroPair = nx.isZero() || ny.isZero();
                     if (zeroPair || (binBits(nx) < bx && binBits(ny) < by)) {
-                        binMulScalarInto(p, M.a, a00); binMulScalarInto(q, M.c, a01); binSubSignedInto(T.a, p, q);
-                        binMulScalarInto(p, M.b, a00); binMulScalarInto(q, M.d, a01); binSubSignedInto(T.b, p, q);
-                        binMulScalarInto(p, M.c, a11); binMulScalarInto(q, M.a, a10); binSubSignedInto(T.c, p, q);
-                        binMulScalarInto(p, M.d, a11); binMulScalarInto(q, M.b, a10); binSubSignedInto(T.d, p, q);
+                        // Matrix entries of a GCD product keep alternating signs, so each new
+                        // entry is a same-sign sum of two scalar products. Fuse them to avoid
+                        // two temporary multiplies plus a signed subtraction per entry.
+                        auto upd = [&](BigInt &dst, const BigInt &u, u64 cu, bool flipU,
+                                      const BigInt &v, u64 cv, bool flipV) {
+                            bool hu = (cu != 0 && !u.d.empty()), hv = (cv != 0 && !v.d.empty());
+                            if (!hu && !hv) { dst = BigInt(); return; }
+                            bool su = u.neg ^ flipU, sv = v.neg ^ flipV;
+                            if (hu && hv && su != sv) {
+                                binMulScalarInto(p, u, cu); binMulScalarInto(q, v, cv);
+                                if (flipU) p.neg = !p.neg && !p.isZero();
+                                if (flipV) q.neg = !q.neg && !q.isZero();
+                                binSubSignedInto(dst, p, q);
+                                return;
+                            }
+                            bool neg = hu ? su : sv;
+                            binLin2MagSum(dst, u, cu, v, cv, neg);
+                            if (hu && !hv) dst.neg = su && !dst.isZero();
+                            if (!hu && hv) dst.neg = sv && !dst.isZero();
+                        };
+                        upd(T.a, M.a, a00, false, M.c, a01, true);
+                        upd(T.b, M.b, a00, false, M.d, a01, true);
+                        upd(T.c, M.c, a11, false, M.a, a10, true);
+                        upd(T.d, M.d, a11, false, M.b, a10, true);
                         bool flip = (nx.isZero() != ny.isZero())
                                     ? nx.isZero()
                                     : (!nx.isZero() && cmpAbs(nx, ny) < 0);
@@ -21888,7 +22793,10 @@ inline BinHMat binHalfGcdBase(const BigInt &a, const BigInt &b, int target) {
     return M;
 }
 #ifndef GJBIN_HGCD_BASE
-#define GJBIN_HGCD_BASE 128
+#define GJBIN_HGCD_BASE 192
+#endif
+#ifndef GJBIN_HGCD_ONE_STEP_MIN
+#define GJBIN_HGCD_ONE_STEP_MIN 1950
 #endif
 inline BinHMat binHalfGcdT(const BigInt &a, const BigInt &b, int target, int dep = 0) {
     if (b.isZero() || (int)b.d.size() <= target) return binHId();
@@ -21897,8 +22805,10 @@ inline BinHMat binHalfGcdT(const BigInt &a, const BigInt &b, int target, int dep
     if (n <= GJBIN_HGCD_BASE) return binHalfGcdBase(a, b, target);
     int sh = n / 2;
     BigInt a1 = binHighLimbs(a, (size_t)sh), b1 = binHighLimbs(b, (size_t)sh);
-    BinHMat R = binHalfGcdT(a1, b1, (int)a1.d.size() / 2 + 4, dep + 1);
-    BigInt c = binHApplyR0(R, a, b), d = binHApplyR1(R, a, b);
+    int rt = (int)a1.d.size() / 2 + 4;
+    BinHMat R = binHalfGcdT(a1, b1, rt, dep + 1);
+    size_t keep = (size_t)n - a1.d.size() + (size_t)rt + 64;
+    BigInt c = binHApplyR0(R, a, b, keep), d = binHApplyR1(R, a, b, keep);
     if (c.neg) c.neg = false;
     if (d.neg) d.neg = false;
     if (d.isZero() || (int)d.d.size() <= target) return R;
@@ -21915,27 +22825,103 @@ inline BinHMat binHalfGcdT(const BigInt &a, const BigInt &b, int target, int dep
     BinHMat S = binHalfGcdT(binHighLimbs(c, (size_t)k), binHighLimbs(d, (size_t)k), target - k + 4, dep + 1);
     return binHMul(S, R);
 }
+// Top-level half-GCD that directly reduces the full operands instead of building
+// and applying the final 2x2 matrix. Saves one full matrix multiply and one full apply.
+inline void binHalfGcdTop(const BigInt &a, const BigInt &b, int target, BigInt &outC, BigInt &outD, int rTarget = 0) {
+    if (b.isZero() || (int)b.d.size() <= target) { outC = a; outD = b; return; }
+    int n = (int)a.d.size();
+    if (n <= GJBIN_HGCD_BASE) {
+        BinHMat M = binHalfGcdBase(a, b, target);
+        outC = binHApplyR0(M, a, b); outD = binHApplyR1(M, a, b);
+        if (outC.neg) outC.neg = false;
+        if (outD.neg) outD.neg = false;
+        return;
+    }
+    int sh = n / 2;
+    BigInt a1 = binHighLimbs(a, (size_t)sh), b1 = binHighLimbs(b, (size_t)sh);
+    int rt = rTarget > 0 ? rTarget : ((int)a1.d.size() / 2 + 4);
+    BinHMat R = binHalfGcdT(a1, b1, rt, 1);
+    size_t keep = (size_t)n - a1.d.size() + (size_t)rt + 64;
+    BigInt c = binHApplyR0(R, a, b, keep), d = binHApplyR1(R, a, b, keep);
+    if (c.neg) c.neg = false;
+    if (d.neg) d.neg = false;
+    if (d.isZero() || (int)d.d.size() <= target) { outC = std::move(c); outD = std::move(d); return; }
+    BigInt q, r;
+    if (c.d.size() >= d.d.size() && c.d.size() <= d.d.size() + 2)
+        divmodAbsKnuth(c, d, q, r);
+    else
+        divmod(c, d, q, r);
+    c = std::move(d); d = std::move(r);
+    if (d.isZero() || (int)d.d.size() <= target) { outC = std::move(c); outD = std::move(d); return; }
+    int k = 2 * target - (int)c.d.size();
+    if (k < 0) k = 0;
+    BinHMat S = binHalfGcdT(binHighLimbs(c, (size_t)k), binHighLimbs(d, (size_t)k), target - k + 4, 1);
+    if (binHIsId(S)) { outC = std::move(c); outD = std::move(d); return; }
+    size_t keepS = (size_t)k + (size_t)(target - k + 4) + 64;
+    BigInt na = binHApplyR0(S, c, d, keepS), nb = binHApplyR1(S, c, d, keepS);
+    if (na.neg) na.neg = false;
+    if (nb.neg) nb.neg = false;
+    outC = std::move(na); outD = std::move(nb);
+}
 inline BigInt gcdHalf(const BigInt &aIn, const BigInt &bIn) {
     BigInt a = absVal(aIn), b = absVal(bIn);
     if (a.isZero()) return b;
     if (b.isZero()) return a;
     if (cmpAbs(a, b) < 0) std::swap(a, b);
+    bool halfDone = false;
+    auto plainDivStep = [&]() {
+        BigInt q, r;
+        divmod(a, b, q, r);
+        a = std::move(b);
+        b = std::move(r);
+    };
     while (!b.isZero()) {
+        int asize = (int)a.d.size();
+        int bsize = (int)b.d.size();
 #ifndef GJBIN_HGCD_FIXED_SWITCH
 #define GJBIN_HGCD_FIXED_SWITCH 2190
 #endif
-        if (a.d.size() <= GJBIN_HGCD_FIXED_SWITCH && b.d.size() <= GJBIN_HGCD_FIXED_SWITCH)
+        if (!halfDone && asize <= 2190) {
+            if (asize >= GJBIN_HGCD_ONE_STEP_MIN) {
+                // 40k-scale: reduce to ~0.75*n, then fixed Lehmer tail.
+                // The old target ~n-1 only shaved ~7% off the operands while
+                // still paying full matrix apply cost; ~0.75*n balances the two.
+                #ifndef GJBIN_HGCD_ONE_NUM
+#define GJBIN_HGCD_ONE_NUM 3
+#define GJBIN_HGCD_ONE_DEN 4
+#endif
+                int rt = (asize * GJBIN_HGCD_ONE_NUM) / GJBIN_HGCD_ONE_DEN;
+                BigInt na, nb;
+                binHalfGcdTop(a, b, rt, na, nb, 0);
+                halfDone = true;
+                if (na.neg || nb.neg) { halfDone = false; plainDivStep(); continue; }
+                if (nb.isZero()) return absVal(na);
+                if (cmpAbs(na, nb) < 0) std::swap(na, nb);
+                if (nb.d.size() >= b.d.size()) { halfDone = false; plainDivStep(); continue; }
+                a = std::move(na); b = std::move(nb);
+                continue;
+            }
             return gcdLehmerFixed<2200>(a, b);
-        if (b.d.size() <= GJBIN_HGCD_FIXED_SWITCH) {
-            BigInt q, r; divmod(a, b, q, r);
-            if (r.isZero()) return b;
-            a = std::move(b); b = std::move(r); continue;
         }
-        BinHMat M = binHalfGcdT(a, b, (int)a.d.size() / 2 + 4);
-        BigInt na = binHApplyR0(M, a, b), nb = binHApplyR1(M, a, b);
-        if (na.neg || nb.neg) { // safety: plain step
-            BigInt q, r; divmod(a, b, q, r); a = std::move(b); b = std::move(r); continue;
+        if (halfDone && asize <= 4380 && bsize <= 4380) {
+            if (asize <= 2190 && bsize <= 2190) return gcdLehmerFixed<2200>(a, b);
+            return gcdLehmerFixed<4400>(a, b);
         }
+        if (!halfDone && bsize <= GJBIN_HGCD_FIXED_SWITCH) {
+            if (a.d.size() <= GJBIN_HGCD_FIXED_SWITCH) return gcdLehmerFixed<2200>(a, b);
+            plainDivStep();
+            continue;
+        }
+        #ifndef GJBIN_HGCD_TARGET_NUM
+#define GJBIN_HGCD_TARGET_NUM 3
+#define GJBIN_HGCD_TARGET_DEN 5
+#endif
+        int target = (asize * GJBIN_HGCD_TARGET_NUM) / GJBIN_HGCD_TARGET_DEN;
+        if (target < 64) target = 64;
+        BigInt na, nb;
+        binHalfGcdTop(a, b, target, na, nb, 0);
+        halfDone = true;
+        if (na.neg || nb.neg) { halfDone = false; plainDivStep(); continue; }
         if (nb.isZero()) return absVal(na);
         if (cmpAbs(na, nb) < 0) std::swap(na, nb);
         if (nb.d.size() >= b.d.size()) {
@@ -21957,7 +22943,7 @@ inline BigInt gcdLehmer(const BigInt &a, const BigInt &b) {
     if (mx <= GJBIN_GCD_FIXED_MAX) {
         if (mx <= 1096) return gcdLehmerFixed<1100>(a, b);
         if (mx <= 2190) return gcdLehmerFixed<2200>(a, b);
-        if (mx <= 4380) return gcdLehmerFixed<4400>(a, b);
+        if (mx <= 4380) return gcdHalf(a, b);
         if (mx <= 8760) return gcdLehmerFixed<8800>(a, b);
         return gcdLehmerFixed<17600>(a, b);
     }
@@ -28684,6 +29670,55 @@ inline void montMulRaw(const MontCtx &ctx, const u64 *a, const u64 *b, u64 *out,
     for (int i = 0; i < n; i++) out[i] = tmp[n + i];
 }
 
+// Dedicated Montgomery reduction: out = a * R^{-1} mod m (no a*b multiply stage).
+// a must be reduced (< m), which holds for every value returned by montMulRaw/montSqrRaw.
+// Used for the final exit from Montgomery form (formerly montMulRaw(cur, 1)).
+inline void montReduceRaw(const MontCtx &ctx, const u64 *a, u64 *out, u64 *tmp) {
+    const int n = ctx.n;
+    const u64 *mod = ctx.mod.data();
+    const int total = 2 * n + 2;
+    for (int i = 0; i < n; i++) tmp[i] = a[i];
+    for (int i = n; i < total; i++) tmp[i] = 0;
+    for (int i = 0; i < n; i++) {
+        u64 q = tmp[i] * ctx.n0inv;
+        u64 carry = 0;
+        for (int j = 0; j < n; j++) {
+            u128 cur = (u128)q * mod[j] + tmp[i + j] + carry;
+            tmp[i + j] = (u64)cur;
+            carry = (u64)(cur >> 64);
+        }
+        int k = i + n;
+        while (carry) {
+            u128 cur = (u128)tmp[k] + carry;
+            tmp[k] = (u64)cur;
+            carry = (u64)(cur >> 64);
+            k++;
+        }
+    }
+    u64 extra = tmp[2 * n];
+    bool ge = (extra != 0);
+    if (!ge) {
+        ge = true;
+        for (int i = n - 1; i >= 0; i--) {
+            if (tmp[n + i] != mod[i]) { ge = tmp[n + i] > mod[i]; break; }
+        }
+    }
+    if (ge) {
+        u64 borrow = 0;
+        for (int i = 0; i < n; i++) {
+            u64 av = tmp[n + i], bv = mod[i];
+            u64 d0 = av - bv;
+            u64 b1 = (av < bv);
+            u64 d1 = d0 - borrow;
+            u64 b2 = (d0 < borrow);
+            tmp[n + i] = d1;
+            borrow = b1 | b2;
+        }
+        extra -= borrow;
+    }
+    for (int i = 0; i < n; i++) out[i] = tmp[n + i];
+}
+
 // �� BigInt ȡ mod n �� limb ���̶�����
 inline void toLimbsN(const BigInt &x, u64 *out, int n) {
     for (int i = 0; i < n; i++) out[i] = (size_t)i < x.d.size() ? x.d[(size_t)i] : 0;
@@ -28867,19 +29902,108 @@ inline GjVec powModMontVec(const BigInt &base, const BigInt &exp,
     return cur;
 }
 
-inline BigInt powModWithCtx(const BigInt &base, const BigInt &exp, const MontCtx &ctx,
-                            const BigInt &m) {
+inline void powModWithCtxTo(BigInt &out, const BigInt &base, const BigInt &exp,
+                            const MontCtx &ctx, const BigInt &m) {
     const int n = ctx.n;
-    if (exp.isZero()) return BigInt(1ULL);
+    if (exp.isZero()) { out.d.assign(1, 1ULL); out.neg = false; return; }
+    const int ebits0 = (int)exp.bitLength();
+    // Small-modulus hot path (RSA-1024/2048/4096 style, <= 2048-bit modulus):
+    // keep all working limbs on the stack for every exponent size.  Exponents
+    // <= 96 bits use plain binary; larger exponents use a 6-bit odd window with
+    // a stack table so they no longer allocate GjVec buffers per call.
+    // Writes directly into `out` so callers can reuse destination capacity.
+    if (n <= 32) {
+        u64 aM[32], cur[32], buf[32], scratch[72];
+        if (!base.neg && cmpAbs(base, m) < 0) toLimbsN(base, aM, n);
+        else { BigInt br = modPos(base, m); toLimbsN(br, aM, n); }
+        montMulRaw(ctx, aM, ctx.R2.data(), aM, scratch);
+        const u64 *ew = exp.d.empty() ? nullptr : exp.d.data();
+        u64 *pcur = cur, *pbuf = buf;
+        if (ebits0 > 96) {
+            const int W = 6, TS = 1 << (W - 1);
+            u64 tab[32 * 32];
+            u64 a2[32];
+            for (int k = 0; k < n; k++) tab[k] = aM[k];
+            montSqrRaw(ctx, aM, a2, scratch);
+            for (int k = 1; k < TS; k++) {
+                montMulRaw(ctx, &tab[(size_t)(k - 1) * n], a2, &tab[(size_t)k * n], scratch);
+            }
+            for (int k = 0; k < n; k++) cur[k] = ctx.oneM[(size_t)k];
+            bool winStarted = false;
+            int i = ebits0 - 1;
+            while (i >= 0) {
+                if (!((ew[(size_t)(i >> 6)] >> (i & 63)) & 1ULL)) {
+                    montSqrRaw(ctx, pcur, pbuf, scratch);
+                    std::swap(pcur, pbuf);
+                    i--;
+                    continue;
+                }
+                int l = i - (W - 1);
+                if (l < 0) l = 0;
+                while (!((ew[(size_t)(l >> 6)] >> (l & 63)) & 1ULL)) l++;
+                unsigned val = 0;
+                for (int k = i; k >= l; k--) val = (val << 1) | (unsigned)((ew[(size_t)(k >> 6)] >> (k & 63)) & 1ULL);
+                int len = i - l + 1;
+                if (!winStarted) {
+                    const u64 *tp = &tab[(size_t)((val - 1) / 2) * n];
+                    for (int k = 0; k < n; k++) pcur[k] = tp[k];
+                    winStarted = true;
+                    i = l - 1;
+                    continue;
+                }
+                for (int k = 0; k < len; k++) {
+                    montSqrRaw(ctx, pcur, pbuf, scratch);
+                    std::swap(pcur, pbuf);
+                }
+                montMulRaw(ctx, pcur, &tab[(size_t)((val - 1) / 2) * n], pbuf, scratch);
+                std::swap(pcur, pbuf);
+                i = l - 1;
+            }
+            u64 *pout = (pcur == cur) ? buf : cur;
+            montReduceRaw(ctx, pcur, pout, scratch);
+            out.d.assign((size_t)n, 0);
+            for (int k = 0; k < n; k++) out.d[(size_t)k] = pout[k];
+            out.norm();
+            out.neg = false;
+            return;
+        }
+        bool started = false;
+        for (int bit = ebits0 - 1; bit >= 0; bit--) {
+            bool one = ((ew[(size_t)(bit >> 6)] >> (bit & 63)) & 1ULL) != 0;
+            if (!started) {
+                if (!one) continue;
+                for (int k = 0; k < n; k++) pcur[k] = aM[k];
+                started = true;
+                continue;
+            }
+            montSqrRaw(ctx, pcur, pbuf, scratch);
+            std::swap(pcur, pbuf);
+            if (one) {
+                montMulRaw(ctx, pcur, aM, pbuf, scratch);
+                std::swap(pcur, pbuf);
+            }
+        }
+        u64 *pout = (pcur == cur) ? buf : cur;
+        montReduceRaw(ctx, pcur, pout, scratch);
+        out.d.assign((size_t)n, 0);
+        for (int k = 0; k < n; k++) out.d[(size_t)k] = pout[k];
+        out.norm();
+        return;
+    }
     GjVec cur = powModMontVec(base, exp, ctx, m);
     GjVec scratch((size_t)(2 * n + 8), 0);
-    GjVec oneN((size_t)n, 0), buf((size_t)n, 0);
-    oneN[0] = 1;
-    montMulRaw(ctx, cur.data(), oneN.data(), buf.data(), scratch.data());
-    BigInt out;
+    GjVec buf((size_t)n, 0);
+    montReduceRaw(ctx, cur.data(), buf.data(), scratch.data());
     out.d.assign((size_t)n, 0);
     for (int k = 0; k < n; k++) out.d[(size_t)k] = buf[(size_t)k];
     out.norm();
+    out.neg = false;
+}
+
+inline BigInt powModWithCtx(const BigInt &base, const BigInt &exp, const MontCtx &ctx,
+                            const BigInt &m) {
+    BigInt out;
+    powModWithCtxTo(out, base, exp, ctx, m);
     return out;
 }
 
@@ -29013,6 +30137,46 @@ inline BigInt powMod(const BigInt &base, const BigInt &exp, const BigInt &m) {
     u64 t = (u64)((u128)diff * xinv & (mod2 - 1));
     BigInt addv = mulSmall(odd, t);
     return add(rOdd, addv);
+}
+
+// In-place variant used by the P4 runtime: writes into an existing BigInt so
+// the destination vector's capacity is reused across calls (saves one
+// malloc/free per powmod).  Errors and edge-case values match powMod().
+inline void powModTo(BigInt &out, const BigInt &base, const BigInt &exp, const BigInt &m) {
+    if (&out == &base || &out == &exp || &out == &m) {
+        BigInt tmp = powMod(base, exp, m);
+        out = std::move(tmp);
+        return;
+    }
+    if (m.isZero()) throw std::runtime_error("GJBIN: modulus is zero");
+    if (m.neg) throw std::invalid_argument("GJBIN: negative modulus");
+    if (m.isOne()) { out.d.clear(); out.neg = false; return; }
+    if (exp.isNeg()) throw std::invalid_argument("GJBIN: negative exponent");
+    if (exp.isZero()) { out.d.assign(1, 1ULL); out.neg = false; return; }
+    if (!base.neg && !exp.neg && base.d.size() <= 1 && exp.d.size() <= 1 && m.d.size() <= 1) {
+        u64 ub = base.d.empty() ? 0 : base.d[0];
+        u64 ue = exp.d.empty() ? 0 : exp.d[0];
+        u64 um = m.d.empty() ? 0 : m.d[0];
+        u64 v = powModU64(ub, ue, um);
+        out.neg = false;
+        if (v == 0) out.d.clear();
+        else out.d.assign(1, v);
+        return;
+    }
+    if (m.isOdd()) {
+        static thread_local MontCtx cachedCtx;
+        static thread_local BigInt cachedM;
+        static thread_local bool hasCache = false;
+        if (!hasCache || cmpAbs(cachedM, m) != 0) {
+            cachedCtx.init(m);
+            cachedM = m;
+            hasCache = true;
+        }
+        powModWithCtxTo(out, base, exp, cachedCtx, m);
+        return;
+    }
+    BigInt tmp = powMod(base, exp, m);
+    out = std::move(tmp);
 }
 
 inline BigInt powMod(const BigInt &base, const BigInt &exp, const BigInt &m, const MontCtx &ctx) {
@@ -30948,11 +32112,12 @@ inline bool Available() { return gjbin_cuda_probe() == 0; }
 // �Զ�������ǰ�Ƿ�����Ĭ�� false�����ú���ʱ������ GPU��
 inline bool Enabled() { return gjbin_cuda_enabled() != 0; }
 // �ֶ�����
-inline void SetEnabled(bool on) { gjbin_cuda_set_enabled(on ? 1 : 0); }
-inline void Enable() { gjbin_cuda_set_enabled(1); }
-inline void Disable() { gjbin_cuda_set_enabled(0); }
+inline void SetEnabled(bool on) { gjbin_cuda_set_enabled(on ? 1 : 0); gpu_detail::resetState(); }
+inline void Enable() { gjbin_cuda_set_enabled(1); gpu_detail::resetState(); }
+inline void Disable() { gjbin_cuda_set_enabled(0); gpu_detail::resetState(); }
+inline void ResetState() { gpu_detail::resetState(); }
 // �ͷű��߳�ռ���Դ棨���� + ��ת���ӱ������´��õ����Զ�������
-inline void Release() { gjbin_cuda_release(); }
+inline void Release() { gjbin_cuda_release(); gpu_detail::resetState(); }
 
 // һ������ɶ����Կ���Ϣ��û�п��� GPU ʱ���� "GPU: none"
 inline std::string Info() {

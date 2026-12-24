@@ -363,7 +363,7 @@ int main() {
         RunResult ri = rt.call("f", args, io);
         RunResult rj = rt.call("f", args, jo);
         expect(ri.ok && ri.value.toDec() == "7", "65535 params interp identity");
-        expect(rj.ok && rj.usedJit && rj.ops == 0 && rj.codeBytes == 26 && rj.value.toDec() == "7",
+        expect(rj.ok && rj.usedJit && rj.ops == 0 && rj.codeBytes > 0 && rj.value.toDec() == "7",
                "65535 params JIT identity boundary");
     }
     {

@@ -55,7 +55,11 @@ enum Op : u8 {
     // v0.2 template-JIT kernel instructions (interpreter fallback when JIT off/unsupported)
     OP_JSCHOOL = 0x50, OP_JADDC = 0x51, OP_JNTT = 0x52, OP_JSUBC = 0x53,
     // v0.3 IR lowering supplement (compatible extension; b-domain compare/shift/negate/ternary add)
-    OP_BCMP = 0x54, OP_BSHL = 0x55, OP_BSHR = 0x56, OP_BNEG = 0x57, OP_BADD3 = 0x58
+    OP_BCMP = 0x54, OP_BSHL = 0x55, OP_BSHR = 0x56, OP_BNEG = 0x57, OP_BADD3 = 0x58, OP_BMONT = 0x59,
+    // v0.4 IR limb/mem lowering support: heap memory, scalar<->limb bridge, scalar bitwise ops
+    OP_MEMALLOC = 0x5A, OP_MEMLOAD = 0x5B, OP_MEMSTORE = 0x5C,
+    OP_BLOW = 0x5D, OP_BFROM = 0x5E,
+    OP_AND = 0x5F, OP_OR = 0x60, OP_XOR = 0x61
 };
 
 struct Instr {
@@ -105,7 +109,9 @@ inline bool isKnownOpcode(u8 op) {
         case OP_MFMA: case OP_MFMA2: case OP_LEHMER_EST: case OP_LEHMER_STEP:
         case OP_LEHMER_BACK: case OP_NTT_BUTTERFLY:
         case OP_JSCHOOL: case OP_JADDC: case OP_JNTT: case OP_JSUBC:
-        case OP_BCMP: case OP_BSHL: case OP_BSHR: case OP_BNEG: case OP_BADD3:
+        case OP_BCMP: case OP_BSHL: case OP_BSHR: case OP_BNEG: case OP_BADD3: case OP_BMONT:
+        case OP_MEMALLOC: case OP_MEMLOAD: case OP_MEMSTORE: case OP_BLOW: case OP_BFROM:
+        case OP_AND: case OP_OR: case OP_XOR:
             return true;
         default: return false;
     }
@@ -383,6 +389,29 @@ inline void nttButterflyRef(const std::vector<u64> &X, const std::vector<u64> &Y
     ox = bigToVec(NU); oy = bigToVec(NV);
     okv = true; cfv = false; zfv = (NU.isZero() && NV.isZero());
 }
+// Montgomery multiply in bigint domain: out = a*b*R^{-1} mod m, R = 2^(64*n), m odd > 1.
+inline bool montMulBig(const gjbin::BigInt &a, const gjbin::BigInt &b, const gjbin::BigInt &m, gjbin::BigInt &out) {
+    if (m.isZero() || m.isEven()) return false;
+    std::vector<u64> mv = bigToVec(m);
+    if (mv.empty() || (mv[0] & 1ULL) == 0) return false;
+    int n = (int)mv.size();
+    gjbin::BigInt A = gjbin::mod(gjbin::Abs(a), m);
+    gjbin::BigInt B = gjbin::mod(gjbin::Abs(b), m);
+    u64 m0 = mv[0], inv = 1;
+    for (int i = 0; i < 6; i++) inv *= 2 - m0 * inv;
+    u64 m0inv = 0ULL - inv;
+    gjbin::BigInt T = gjbin::mul(A, B);
+    for (int i = 0; i < n; i++) {
+        std::vector<u64> tv = bigToVec(T);
+        u64 u = (tv.empty() ? 0ULL : tv[0]) * m0inv;
+        T = gjbin::add(T, gjbin::mul(gjbin::BigInt(u), m));
+        T.shrBitsInPlace(64);
+    }
+    if (!T.isNeg() && gjbin::cmp(T, m) >= 0) T = gjbin::sub(T, m);
+    out = T;
+    return true;
+}
+
 } // namespace detail
 
 // 文本汇编器：每条指令一行，分号后注释；label: 可单独成行或位于指令前。
@@ -575,6 +604,15 @@ inline Module assemble(const std::string &src) {
         else if (mn == "bshr") { need(3); in.op = OP_BSHR; in.x0 = reg(toks[1], 'b'); in.x1 = reg(toks[2], 'b'); in.x2 = reg(toks[3], 's'); }
         else if (mn == "bneg") { need(2); in.op = OP_BNEG; in.x0 = reg(toks[1], 'b'); in.x1 = reg(toks[2], 'b'); }
         else if (mn == "badd3") { need(4); in.op = OP_BADD3; in.x0 = reg(toks[1], 'b'); in.x1 = reg(toks[2], 'b'); in.x2 = reg(toks[3], 'b'); in.x3 = reg(toks[4], 'b'); }
+        else if (mn == "bmont") { need(4); in.op = OP_BMONT; in.x0 = reg(toks[1], 'b'); in.x1 = reg(toks[2], 'b'); in.x2 = reg(toks[3], 'b'); in.x3 = reg(toks[4], 'b'); }
+        else if (mn == "memalloc") { need(2); in.op = OP_MEMALLOC; in.x0 = reg(toks[1], 's'); in.x1 = reg(toks[2], 's'); }
+        else if (mn == "memload") { need(3); in.op = OP_MEMLOAD; in.x0 = reg(toks[1], 's'); in.x1 = reg(toks[2], 's'); in.x2 = reg(toks[3], 's'); }
+        else if (mn == "memstore") { need(4); in.op = OP_MEMSTORE; in.x0 = reg(toks[1], 's'); in.x1 = reg(toks[2], 's'); in.x2 = reg(toks[3], 's'); in.x3 = reg(toks[4], 's'); }
+        else if (mn == "blow") { need(2); in.op = OP_BLOW; in.x0 = reg(toks[1], 's'); in.x1 = reg(toks[2], 'b'); }
+        else if (mn == "bfrom") { need(2); in.op = OP_BFROM; in.x0 = reg(toks[1], 'b'); in.x1 = reg(toks[2], 's'); }
+        else if (mn == "and") { need(3); in.op = OP_AND; in.x0 = reg(toks[1], 's'); in.x1 = reg(toks[2], 's'); in.x2 = reg(toks[3], 's'); }
+        else if (mn == "or") { need(3); in.op = OP_OR; in.x0 = reg(toks[1], 's'); in.x1 = reg(toks[2], 's'); in.x2 = reg(toks[3], 's'); }
+        else if (mn == "xor") { need(3); in.op = OP_XOR; in.x0 = reg(toks[1], 's'); in.x1 = reg(toks[2], 's'); in.x2 = reg(toks[3], 's'); }
         else throw std::runtime_error("GJ-ISA: unknown mnemonic '" + mn + "' at: " + line);
         mod.code.push_back(in);
     }
@@ -588,6 +626,7 @@ struct VM {
     std::vector<u64> s;
     std::vector<gjbin::BigInt> b;
     std::vector<std::vector<u64> > m;
+    std::vector<std::vector<u64> > heap; // handles allocated by OP_MEMALLOC
     const Module *mod = nullptr;
     size_t pc = 0;
     bool zf = false, cf = false, ok = true, halted = false;
@@ -670,6 +709,31 @@ struct VM {
         }
         case OP_CTZ: {
             u64 v = S(in.x1); S(in.x0) = v ? (u64)__builtin_ctzll(v) : 64; break;
+        }
+        case OP_AND: S(in.x0) = S(in.x1) & S(in.x2); zf = (S(in.x0) == 0); break;
+        case OP_OR: S(in.x0) = S(in.x1) | S(in.x2); zf = (S(in.x0) == 0); break;
+        case OP_XOR: S(in.x0) = S(in.x1) ^ S(in.x2); zf = (S(in.x0) == 0); break;
+        case OP_MEMALLOC: {
+            u64 n = S(in.x1);
+            if (n > 1000000ULL) { S(in.x0) = 0; ok = false; zf = true; break; }
+            heap.emplace_back((size_t)n, 0ULL);
+            S(in.x0) = (u64)(heap.size() - 1);
+            ok = true; zf = (n == 0);
+            break;
+        }
+        case OP_MEMLOAD: {
+            u64 h = S(in.x1), idx = S(in.x2);
+            if (h < heap.size() && idx < heap[(size_t)h].size()) {
+                S(in.x0) = heap[(size_t)h][(size_t)idx]; ok = true; zf = (S(in.x0) == 0);
+            } else { S(in.x0) = 0; ok = false; zf = true; }
+            break;
+        }
+        case OP_MEMSTORE: {
+            u64 h = S(in.x1), idx = S(in.x2), v = S(in.x3);
+            if (h < heap.size() && idx < heap[(size_t)h].size()) {
+                heap[(size_t)h][(size_t)idx] = v; S(in.x0) = v; ok = true; zf = (v == 0);
+            } else { S(in.x0) = 0; ok = false; zf = true; }
+            break;
         }
         /* m-domain opcodes 0x20..0x2D and 0x43..0x45 are routed through execM()'s dispatch table (see below). */
         case OP_MFMA: {
@@ -852,6 +916,18 @@ struct VM {
             B(in.x0) = gjbin::negate(B(in.x1)); break;
         case OP_BADD3:
             B(in.x0) = gjbin::add(gjbin::add(B(in.x1), B(in.x2)), B(in.x3)); break;
+        case OP_BLOW: {
+            u64 lo = B(in.x1).d.empty() ? 0ULL : B(in.x1).d[0];
+            S(in.x0) = lo; zf = (lo == 0); break;
+        }
+        case OP_BFROM:
+            B(in.x0) = gjbin::BigInt(S(in.x1)); zf = (S(in.x1) == 0); break;
+        case OP_BMONT: {
+            gjbin::BigInt out;
+            bool okm = detail::montMulBig(B(in.x1), B(in.x2), B(in.x3), out);
+            if (!okm) { ok = false; cf = true; zf = true; B(in.x0) = gjbin::BigInt(0); break; }
+            B(in.x0) = out; ok = true; cf = false; zf = out.isZero(); break;
+        }
         default:
             if ((in.op >= OP_MZERO && in.op <= OP_MLOW) ||
                 (in.op >= OP_MLEH2 && in.op <= OP_BLOWADDMUL)) {
@@ -1083,6 +1159,7 @@ inline void mCmpH(VM &vm, const Instr &in) {
     vm.s[in.x0] = (u64)(long long)c;
 }
 inline void mLowH(VM &vm, const Instr &in) { vm.s[in.x0] = vm.m[in.x1].empty() ? 0ULL : vm.m[in.x1][0]; }
+
 
 } // namespace detail
 

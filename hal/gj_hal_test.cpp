@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(GJ_HAL_NO_GJBIN)
 #include "gj_hal_gjbin.h"
 #else
 #include "gj_hal.h"
@@ -22,7 +22,7 @@
 using namespace gjhal;
 
 static BoundHal chooseHal(const char *req) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(GJ_HAL_NO_GJBIN)
     return selectHalGjbin(req);
 #else
     return selectHal(req);
@@ -263,14 +263,24 @@ static bool testNeon(const Hal &h) {
         std::printf("HAL_NEON UNAVAILABLE selected=%s (not tested, not faked)\n", h.name);
         return false;
     }
-    runDifferential(h, "neon add/sub/mul/lehmer differential");
+#if GJ_HAL_ARM64
+    check(h.ops.add_n == &detail::t_neon_add_n, "neon add_n wired");
+    check(h.ops.sub_n == &detail::t_neon_sub_n, "neon sub_n wired");
+    check(h.ops.cmp == &detail::t_neon_cmp, "neon cmp wired");
+    check(h.ops.mul_1 == &detail::t_neon_mul_1, "neon mul_1 wired");
+    check(h.ops.addmul_1 == &detail::t_neon_addmul_1, "neon addmul_1 wired");
+    check(h.ops.submul_1 == &detail::t_neon_submul_1, "neon submul_1 wired");
+#endif
+    runDifferential(h, "neon add/sub/cmp/mul differential");
     u64 before = stats().add_n;
     std::vector<u64> a(17), b(17), r(17);
     fill_random(a); fill_random(b);
     u64 c = h.ops.add_n(r.data(), a.data(), b.data(), a.size());
     check(stats().add_n == before + 1, "neon add_n dispatch count");
     (void)c;
-    std::printf("HAL_NEON TESTED backend=neon kernels=add_n,sub_n; mul_1/addmul_1/lehmer2=scalar\n");
+    // Confirm the multiply kernels are reached through the NEON trampolines
+    // (runDifferential already checked their results and stats increments).
+    std::printf("HAL_NEON TESTED backend=neon kernels=add_n,sub_n,cmp,mul_1,addmul_1,submul_1; lehmer2=scalar\n");
     return true;
 }
 
@@ -355,8 +365,32 @@ int main() {
         if (ax2.sel.id == BackendId::Avx2) runDifferential(ax2.hal, "avx2 backend differential");
         else std::printf("HAL_BACKEND avx2 skipped fallback=%d reason=%s\n", (int)ax2.sel.fallback, ax2.sel.reason);
         BoundHal ax5 = chooseHal("avx512");
-        if (ax5.sel.id == BackendId::Avx512Ifma) runDifferential(ax5.hal, "avx512 backend differential");
-        else std::printf("HAL_BACKEND avx512 skipped fallback=%d reason=%s\n", (int)ax5.sel.fallback, ax5.sel.reason);
+        if (ax5.sel.id == BackendId::Avx512Ifma) {
+#if GJ_HAL_X86
+            check(ax5.hal.ops.add_n == &detail::t_avx512_add_n, "avx512 add_n wired");
+            check(ax5.hal.ops.sub_n == &detail::t_avx512_sub_n, "avx512 sub_n wired");
+            check(ax5.hal.ops.cmp == &detail::t_avx512_cmp, "avx512 cmp wired");
+            check(ax5.hal.ops.mul_1 == &detail::t_avx512_mul_1, "avx512 mul_1 wired");
+            check(ax5.hal.ops.addmul_1 == &detail::t_avx512_addmul_1, "avx512 addmul_1 wired");
+            check(ax5.hal.ops.submul_1 == &detail::t_avx512_submul_1, "avx512 submul_1 wired");
+            u64 b_add = stats().add_n, b_sub = stats().sub_n, b_cmp = stats().cmp;
+            u64 b_mul = stats().mul_1, b_am = stats().addmul_1, b_sm = stats().submul_1;
+            std::vector<u64> x(17), y(17), z(17);
+            fill_random(x); fill_random(y); fill_random(z);
+            u64 sink = ax5.hal.ops.add_n(z.data(), x.data(), y.data(), 17);
+            sink ^= ax5.hal.ops.sub_n(z.data(), x.data(), y.data(), 17);
+            sink ^= (u64)ax5.hal.ops.cmp(x.data(), y.data(), 17);
+            sink ^= ax5.hal.ops.mul_1(z.data(), x.data(), 17, next64());
+            sink ^= ax5.hal.ops.addmul_1(z.data(), x.data(), 17, next64());
+            sink ^= ax5.hal.ops.submul_1(z.data(), x.data(), 17, next64());
+            (void)sink;
+            check(stats().add_n == b_add + 1 && stats().sub_n == b_sub + 1 && stats().cmp == b_cmp + 1 &&
+                  stats().mul_1 == b_mul + 1 && stats().addmul_1 == b_am + 1 && stats().submul_1 == b_sm + 1,
+                  "avx512 per-op dispatch counts");
+            std::printf("HAL_AVX512 TESTED backend=avx512 kernels=add_n,sub_n,cmp,mul_1,addmul_1,submul_1; lehmer2=scalar\n");
+#endif
+            runDifferential(ax5.hal, "avx512 backend differential");
+        } else std::printf("HAL_BACKEND avx512 skipped fallback=%d reason=%s\n", (int)ax5.sel.fallback, ax5.sel.reason);
     }
 
     // HAL-04: IFMA52 mul_1/addmul_1 on hardware; clear unverified note otherwise.
