@@ -43,6 +43,7 @@ g++ -O2 -std=c++11 -I . your.cpp -o demo
 | `ir/` | 中间表示头文件、`gjc` 驱动、测试与示例 `.gjir`（GJ-IR；支持 SSA 文本 IR、解析/验证/构建/优化、`limb`/`mem` 类型与扩展测试）。 |
 | `hal/` | 硬件抽象层 v0.4 头文件：标量 / base / BMI2+ADX / AVX2 / AVX-512 / IFMA52 / NEON limb 原语、运行期检测与强制切换、与 `gjbin` 的适配、测试与基准源码（GJ-HAL）。 |
 | `par/` | 任务图调度、并行 Karatsuba/NTT、IR 适配层，以及 `gj_par_steal.h` 工作窃取线程池扩展与测试（GJ-PAR）。 |
+| `hw/` | 硬件模型原型（HW-01~03）：`MFMA2` 指令原语软件模型、RV32IM+GJ 自定义扩展模拟器、周期级流水线模型、RISC-V 基准汇编、MFMA2 Verilog 原型/测试台，以及 `hw/docs/` 中的三份研究备忘。属原型与软件对拍，不是流片或 FPGA 实测。 |
 | `gen/` | 将参数化 NTT/公式展开为 GJ-IR 的生成器、扩展测试与性能 harness（GJ-GEN；NTT 支持 `n=2..64`，含固定输入、运行期输入、循环/内存形式及通用公式模板）。 |
 | `v10/` | GJ-DSL、GJB 容器、`gjc_v10` 驱动、测试、示例 `.gj` 与打包脚本（GJ v1.0）。DSL 目前只支持不带分支/循环/递归/输入/除法的直线子集。 |
 | `p4/` | GJ-DSL P4 运行期与 x86-64 直线 JIT 原型：支持运行期 bigint 参数、函数调用、可重复执行与 Auto/Jit/Interp 模式，含 CLI、测试、示例和 CLI 测试脚本。不含控制流/递归；JIT 未在非 x86-64 平台验证。 |
@@ -95,6 +96,7 @@ all basic checks passed (15 checks)
 - `hal/gj_hal_test.cpp` 在禁用可选 GMP 对照、链接 `asm/gj_asm_x86_64.S` 的条件下编译运行通过，输出 `GJ_HAL_V04 OK fails=0 checks=1832 auto=avx2`；本机没有 AVX-512 IFMA 与 NEON，相关后端明确报告 unavailable，未做伪测。
 - `par/gj_par_ext_test.cpp`（工作窃取线程池与 SIMD 扩展）在 g++ 16.2（C++17，`-O2`）下运行通过，输出 `STEAL_TEST fails=0 tasks=1000`。
 - `isa/` 测试通过：`gj_isa_test.cpp` 输出 `GJ-ISA ALL OK fails=0`，`gj_isa_v02_test.cpp` 输出 `GJ_ISA_V02 OK fails=0 cases=160`。
+- `hw/` 软件模型测试在 g++ 16.2（C++17，`-O2`）下通过：`hw_sim_test.cpp` 输出 `hw_sim checks=25459 fails=0`，`riscv_ext_sim_test.cpp` 输出 `RISCV_EXT_TEST fails=0 checks=160015`，`hw02_cycle_test.cpp` 与 `hw02_cycle_sim_test.cpp` 均输出 `fails=0`。`riscv_perf.cpp` 需要先用 RISC-V 工具链生成 `riscv_bin/*.elf`，本次未运行；Verilog 测试台需要 iverilog，本次未做 RTL 仿真。
 - `dashu_bin_cuda.cu` 本次用 CUDA 13.4 的 `nvcc -c -O2 -std=c++17 -arch=sm_120` 编译成目标文件成功；尚未做链接和 GPU 运行验证，因此 GPU 路径是否可用没有确认。
 - `asm/`、`port/`、`jit/`、`v10/` 等其余目录是开发阶段整理的源码快照；除上面写明的测试外，本次没有逐项单独复跑，因此不在这里给出统一的“已全部通过”结论。
 - 本次更新没有做整体性能对比；仓库不提供“全面超过某库”之类的性能结论。部分模块文档中的数字只是开发阶段特定平台、特定规模下的记录。

@@ -1,0 +1,6 @@
+# HW-01 simulation + generic synthesis check for gj_mfma2_pipe
+# usage (Linux, from hw/rtl): iverilog -g2005 -o tb.vvp gj_mfma2_pipe.v gj_mfma2_pipe_tb.v && vvp tb.vvp
+# usage (yosys): yosys -s synth_mfma2.ys
+read_verilog gj_mfma2_pipe.v
+synth -top gj_mfma2_pipe
+stat
